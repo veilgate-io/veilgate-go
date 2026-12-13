@@ -51,7 +51,7 @@ func (e *Engine) Middleware(next http.Handler) http.Handler {
 		if !isOpen && r.URL.Path != e.callPath {
 			// Sensitive endpoints may be declared tunnel-only: refuse them in plaintext.
 			if e.protectedRequest(r) {
-				writeJSON(w, http.StatusForbidden, map[string]any{"error": "tunnel_required"}, nil)
+				writeJSON(w, http.StatusForbidden, nil, nil) // no body: nothing says why
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -65,16 +65,17 @@ func (e *Engine) Middleware(next http.Handler) http.Handler {
 			return
 		}
 		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"}, cors)
+			writeJSON(w, http.StatusMethodNotAllowed, e.errorReply(0, "method_not_allowed").JSON, cors)
 			return
 		}
 		client := e.clientOf(r)
-		fail := func() { writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "veilgate_error"}, cors) }
+		fail := func() { writeJSON(w, http.StatusInternalServerError, e.errorReply(0, "veilgate_error").JSON, cors) }
+		tooBig := func() { writeJSON(w, http.StatusRequestEntityTooLarge, e.errorReply(0, "too_large").JSON, cors) }
 
 		if isOpen {
 			body, tooLarge, err := readLimited(w, r, MaxHelloBytes)
 			if tooLarge {
-				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "too_large"}, cors)
+				tooBig()
 				return
 			} else if err != nil {
 				return // the client went away mid-body
@@ -84,13 +85,22 @@ func (e *Engine) Middleware(next http.Handler) http.Handler {
 				fail()
 				return
 			}
+			if reply.Bytes != nil {
+				setHeaders(w, cors)
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Length", strconv.Itoa(len(reply.Bytes)))
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(reply.Status)
+				_, _ = w.Write(reply.Bytes)
+				return
+			}
 			writeJSON(w, reply.Status, reply.JSON, cors)
 			return
 		}
 
-		record, tooLarge, err := readLimited(w, r, e.maxBodySize+MinRecord)
+		record, tooLarge, err := readLimited(w, r, e.maxBodySize+MinRecord+SIDBytes)
 		if tooLarge {
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "too_large"}, cors)
+			tooBig()
 			return
 		} else if err != nil {
 			return
@@ -110,7 +120,7 @@ func (e *Engine) Middleware(next http.Handler) http.Handler {
 			sealed, err := e.SealWithHeaders(r.Context(), call.Ctx, status, body, inner)
 			if errors.Is(err, ErrSessionGone) {
 				// The session vanished while the application was working: make the client handshake again.
-				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "pq_session"}, cors)
+				writeJSON(w, http.StatusUnauthorized, e.errorReply(0, "pq_session").JSON, cors)
 				return
 			} else if err != nil {
 				fail()
@@ -180,6 +190,14 @@ func setHeaders(w http.ResponseWriter, h map[string]string) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v map[string]any, headers map[string]string) {
+	if v == nil {
+		// The bare status: error codes are switched off, or there is nothing to say.
+		setHeaders(w, headers)
+		w.Header().Set("Content-Length", "0")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(status)
+		return
+	}
 	b, _ := json.Marshal(v)
 	setHeaders(w, headers)
 	w.Header().Set("Content-Type", "application/json")
@@ -210,18 +228,29 @@ func (e *Engine) restoreRequest(r *http.Request, call *Call) (*http.Request, err
 		return nil, errors.New("veilgate: bad inner path")
 	}
 	inner := r.Clone(context.WithValue(r.Context(), tunnelKey{}, true))
+	if !e.inherit {
+		// Strict mode: nothing of the outer request reaches the application; Host is in r.Host.
+		inner.Header = http.Header{}
+	}
 	for _, h := range []string{e.sessionHdr, "Content-Length", "Content-Type", "Transfer-Encoding", "Accept-Encoding"} {
-		inner.Header.Del(h)
+		if h != "" {
+			inner.Header.Del(h)
+		}
 	}
 	for name, value := range call.Headers {
 		if validHeaderName(name) && validHeaderValue(value) {
 			inner.Header.Set(name, value)
 		}
 	}
+	// A raw body (a file, a multipart form) is handed on byte for byte; a JSON value as its text.
 	body := []byte(call.Body)
+	fallbackType := "application/json"
+	if call.Raw != nil {
+		body, fallbackType = call.Raw, "application/octet-stream"
+	}
 	if body != nil {
 		if inner.Header.Get("Content-Type") == "" {
-			inner.Header.Set("Content-Type", "application/json")
+			inner.Header.Set("Content-Type", fallbackType)
 		}
 		inner.Header.Set("Content-Length", strconv.Itoa(len(body)))
 	}

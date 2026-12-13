@@ -303,13 +303,8 @@ func TestProxyLockoutUsesTheForwardedClient(t *testing.T) {
 	}
 	for range 2 {
 		bad := as("203.0.113.9", "guess")
-		if res, err := bad.Hello(); err != nil || res.Status != http.StatusOK {
-			t.Fatalf("hello: %v", err)
-		}
-		_, err := bad.Call(testclient.Message{P: "/json"})
-		var se *testclient.StatusError
-		if !errors.As(err, &se) || se.Response.Status != http.StatusUnauthorized {
-			t.Fatalf("bad token: %v", err)
+		if res, err := bad.Hello(); err != nil || res.Status != http.StatusUnauthorized {
+			t.Fatalf("bad token: %v %v", res, err)
 		}
 	}
 	if res, _ := as("203.0.113.9", token).Hello(); res.Status != http.StatusTooManyRequests {

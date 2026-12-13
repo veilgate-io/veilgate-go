@@ -58,6 +58,9 @@ func New(cfg *Config, logger *slog.Logger) (*Proxy, error) {
 		PreviousTokens: cfg.PreviousTokens,
 		Pad:            zeroOff(cfg.Pad),
 		OuterHeaders:   cfg.OuterHeaders,
+		ErrorCodes:     veilgate.Bool(cfg.ErrorCodes),
+		InheritHeaders: veilgate.Bool(cfg.InheritHeaders),
+		Compress:       cfg.Compress,
 		HandshakeLimit: veilgate.HandshakeLimit{Max: zeroOff(cfg.HandshakeLimit)},
 	})
 	if err != nil {

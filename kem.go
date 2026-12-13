@@ -18,7 +18,7 @@ type Suite struct {
 	PublicKeySize int
 	CipherSize    int
 
-	label     string // key schedule label, "veilgate v1 <id>"
+	label     string // key schedule label, "veilgate v2 <id>"
 	kemLabel  string // combiner domain separator
 	mlkemPK   int    // size of the ML-KEM half of the public key
 	mlkemCT   int    // size of the ML-KEM half of the ciphertext
@@ -39,12 +39,12 @@ const SharedSecretSize = 32
 var (
 	hybrid768 = &Suite{
 		ID: SuiteHybrid768, Level: 3, PublicKeySize: 1216, CipherSize: 1120,
-		label: "veilgate v1 hybrid-768", kemLabel: `\.//^\`, mlkemPK: 1184, mlkemCT: 1088,
+		label: "veilgate v2 hybrid-768", kemLabel: `\.//^\`, mlkemPK: 1184, mlkemCT: 1088,
 		curve: ecdh.X25519(), curveSeed: 32,
 	}
 	hybrid1024 = &Suite{
 		ID: SuiteHybrid1024, Level: 5, PublicKeySize: 1665, CipherSize: 1665,
-		label: "veilgate v1 hybrid-1024", kemLabel: "MLKEM1024-P384", mlkemPK: 1568, mlkemCT: 1568,
+		label: "veilgate v2 hybrid-1024", kemLabel: "MLKEM1024-P384", mlkemPK: 1568, mlkemCT: 1568,
 		curve: ecdh.P384(), curveSeed: 48, mlkem1024: true,
 	}
 	suites = map[string]*Suite{SuiteHybrid768: hybrid768, SuiteHybrid1024: hybrid1024}

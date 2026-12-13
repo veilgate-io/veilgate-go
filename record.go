@@ -11,7 +11,7 @@ import (
 
 // Protocol constants (SPEC §3).
 const (
-	Version   = 1
+	Version   = 2
 	tagSize   = 16
 	MinRecord = 8 + tagSize // counter + GCM tag: the smallest possible record
 )

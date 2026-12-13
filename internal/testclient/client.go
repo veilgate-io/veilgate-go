@@ -27,8 +27,12 @@ type Client struct {
 	// a default-configured server.
 	OpenPath      string // open segment appended to BasePath; default "/open"
 	CallPath      string // call segment appended to BasePath; default "/call"
-	SessionHeader string // session header name; default veilgate.SessionHeader
+	SessionHeader string // session header name; empty: the session id leads the call body
 	Fields        veilgate.Fields
+
+	// OpenRequest and OpenResponse are the last handshake as it crossed the wire.
+	OpenRequest  []byte
+	OpenResponse []byte
 
 	SID     string
 	Keys    veilgate.Keys
@@ -55,9 +59,6 @@ func (c *Client) fields() veilgate.Fields {
 
 func (c *Client) openURL() string { return c.base() + orDefault(c.OpenPath, "/open") }
 func (c *Client) callURL() string { return c.base() + orDefault(c.CallPath, "/call") }
-func (c *Client) sessionHeader() string {
-	return orDefault(c.SessionHeader, veilgate.SessionHeader)
-}
 
 // Response is a plaintext HTTP answer of a tunnel endpoint.
 type Response struct {
@@ -80,8 +81,8 @@ func (c *Client) post(url, contentType string, body []byte, sid string) (*Respon
 		return nil, err
 	}
 	req.Header.Set("Content-Type", contentType)
-	if sid != "" {
-		req.Header.Set(c.sessionHeader(), sid)
+	if sid != "" && c.SessionHeader != "" {
+		req.Header.Set(c.SessionHeader, sid)
 	}
 	if c.Origin != "" {
 		req.Header.Set("Origin", c.Origin)
@@ -103,9 +104,12 @@ func (c *Client) post(url, contentType string, body []byte, sid string) (*Respon
 	return out, nil
 }
 
-// Hello performs the handshake. On 200 the client holds a session; any other status is
-// returned untouched.
-func (c *Client) Hello() (*Response, error) {
+// Hello performs the handshake. On 200 the client holds a session. The answer of a 200 or a 426
+// is opened from its envelope into JSON; any other status is returned untouched.
+func (c *Client) Hello() (*Response, error) { return c.HelloWith(nil) }
+
+// HelloWith is Hello with members of the request replaced or added (a nil value removes one).
+func (c *Client) HelloWith(override map[string]any) (*Response, error) {
 	ids := c.Suites
 	if len(ids) == 0 {
 		ids = []string{veilgate.SuiteHybrid768}
@@ -120,10 +124,39 @@ func (c *Client) Hello() (*Response, error) {
 	}
 	pk := kp.PublicKey()
 	f := c.fields()
-	body, _ := json.Marshal(map[string]any{f.V: 1, f.Suites: ids, f.Pk: base64.StdEncoding.EncodeToString(pk)})
-	res, err := c.post(c.openURL(), "application/json", body, "")
-	if err != nil || res.Status != http.StatusOK {
+	request := map[string]any{f.V: veilgate.Version, f.Suites: ids, f.Pk: base64.StdEncoding.EncodeToString(pk)}
+	for k, v := range override {
+		if v == nil {
+			delete(request, k)
+		} else {
+			request[k] = v
+		}
+	}
+	body, _ := json.Marshal(request)
+	envelope, err := veilgate.DeriveEnvelopeKeys(c.Token)
+	if err != nil {
+		return nil, err
+	}
+	if c.OpenRequest, err = veilgate.SealEnvelope(envelope.C2S, veilgate.EnvelopeRequestAAD(), body); err != nil {
+		return nil, err
+	}
+	res, err := c.post(c.openURL(), "application/octet-stream", c.OpenRequest, "")
+	if err != nil {
 		return res, err
+	}
+	c.OpenResponse = res.Body
+	if res.Status == http.StatusOK || res.Status == http.StatusUpgradeRequired {
+		plain, err := veilgate.OpenEnvelope(envelope.S2C, veilgate.EnvelopeResponseAAD(c.OpenRequest), res.Body)
+		if err != nil {
+			return res, fmt.Errorf("handshake answer does not open: %w", err)
+		}
+		res.JSON = nil
+		if err := json.Unmarshal(plain, &res.JSON); err != nil {
+			return res, err
+		}
+	}
+	if res.Status != http.StatusOK {
+		return res, nil
 	}
 	if got, _ := res.JSON[f.Suite].(string); got != suite.ID {
 		return res, fmt.Errorf("server chose %q, offered %q", got, suite.ID)
@@ -151,6 +184,9 @@ type Message struct {
 	P string            `json:"p"`
 	B any               `json:"b,omitempty"`
 	H map[string]string `json:"h,omitempty"`
+	Z int               `json:"z,omitempty"` // 1: the response may come compressed
+	// Raw is a body sent as bytes behind the JSON head instead of as the b member.
+	Raw []byte `json:"-"`
 }
 
 // Seal builds the next request record and returns its counter.
@@ -159,6 +195,9 @@ func (c *Client) Seal(msg any) (counter uint64, record []byte, err error) {
 	if err != nil {
 		return 0, nil, err
 	}
+	if m, ok := msg.(Message); ok && m.Raw != nil {
+		plain = veilgate.Frame(plain, m.Raw)
+	}
 	c.Counter++
 	record, err = veilgate.SealRecord(c.Keys.C2S, c.Counter, veilgate.RequestAAD(), plain)
 	return c.Counter, record, err
@@ -166,6 +205,14 @@ func (c *Client) Seal(msg any) (counter uint64, record []byte, err error) {
 
 // Post sends a record to /call and returns the raw answer.
 func (c *Client) Post(record []byte) (*Response, error) {
+	if c.SessionHeader == "" {
+		// No session header: the session id leads the body.
+		sid, err := base64.RawURLEncoding.DecodeString(c.SID)
+		if err != nil {
+			return nil, err
+		}
+		record = append(sid, record...)
+	}
 	return c.post(c.callURL(), "application/octet-stream", record, c.SID)
 }
 
@@ -177,6 +224,8 @@ type Inner struct {
 	// string, or to an array when the header was sent more than once.
 	Headers map[string]any `json:"h"`
 	Outer   *Response      `json:"-"`
+	// Raw is a body that came as bytes (a file, an image); nil when it came as a JSON value.
+	Raw []byte `json:"-"`
 }
 
 // Open decrypts a response record bound to the given request counter.
@@ -185,8 +234,15 @@ func (c *Client) Open(requestCounter uint64, record []byte) (*Inner, error) {
 	if err != nil {
 		return nil, err
 	}
-	in := &Inner{}
-	return in, json.Unmarshal(plain, in)
+	if plain, err = veilgate.Inflate(plain); err != nil {
+		return nil, err
+	}
+	head, raw, err := veilgate.Unframe(plain)
+	if err != nil {
+		return nil, err
+	}
+	in := &Inner{Raw: raw}
+	return in, json.Unmarshal(head, in)
 }
 
 // Call sends one request through the tunnel. A plaintext error answer (401, 409, 429 ...) is

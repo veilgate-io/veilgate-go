@@ -25,7 +25,8 @@ import (
 )
 
 // Protocol limits and defaults. MaxHelloBytes caps the plaintext open request. SessionHeader is
-// the default name of the session header (see Options.SessionHeader to change it).
+// the session header name earlier versions used; by default there is no session header now and
+// the session id leads the call body (see Options.SessionHeader).
 const (
 	MaxHelloBytes = 16 * 1024
 	SessionHeader = "X-PQ-Session"
@@ -111,9 +112,18 @@ type Options struct {
 	// CallPath is the record segment appended to BasePath. Default "/call". A leading slash is
 	// added if missing.
 	CallPath string
-	// SessionHeader names the request header that carries the session id on /call. It is compared
-	// case-insensitively. Default "X-PQ-Session".
+	// SessionHeader names a request header that carries the session id on /call, compared
+	// case-insensitively. Default: none, the session id is the first 16 bytes of the call body.
 	SessionHeader string
+	// ErrorCodes false makes the tunnel endpoints answer errors with a status and no body.
+	// Default true.
+	ErrorCodes *bool
+	// InheritHeaders false gives the restored request only Host and the headers sent inside the
+	// record; cookies and every other header of the outer request are dropped. Default true.
+	InheritHeaders *bool
+	// Compress lists patterns of paths whose responses are compressed before they are sealed. Do
+	// not list paths whose response mixes a secret with input an attacker can choose.
+	Compress []string
 	// Fields renames the JSON members of the plaintext handshake. See Fields.
 	Fields Fields
 	// MinLevel is the minimum NIST level a client must negotiate: 3 (default) or 5.
@@ -167,6 +177,9 @@ type Engine struct {
 	openPath    string
 	callPath    string
 	sessionHdr  string
+	errorCodes  bool
+	inherit     bool
+	compress    *PathMatcher
 	fields      Fields
 	allowed     []string
 	protected   *PathMatcher
@@ -213,7 +226,9 @@ func New(o Options) (*Engine, error) {
 	base = strings.TrimRight(base, "/")
 	e.openPath = base + pathSegment(o.OpenPath, "/open")
 	e.callPath = base + pathSegment(o.CallPath, "/call")
-	e.sessionHdr = orString(o.SessionHeader, SessionHeader)
+	e.sessionHdr = strings.TrimSpace(o.SessionHeader)
+	e.errorCodes = o.ErrorCodes == nil || *o.ErrorCodes
+	e.inherit = o.InheritHeaders == nil || *o.InheritHeaders
 	e.fields = o.Fields.withDefaults()
 
 	minLevel := o.MinLevel
@@ -229,6 +244,9 @@ func New(o Options) (*Engine, error) {
 	var err error
 	if e.protected, err = NewPathMatcher(o.ProtectedPaths); err != nil {
 		return nil, fmt.Errorf("veilgate: ProtectedPaths: %w", err)
+	}
+	if e.compress, err = NewPathMatcher(o.Compress); err != nil {
+		return nil, fmt.Errorf("veilgate: Compress: %w", err)
 	}
 	if e.store = o.Store; e.store == nil {
 		e.store = NewMemoryStore()
@@ -306,7 +324,7 @@ func (e *Engine) OpenPath() string { return e.openPath }
 // CallPath is the record endpoint, e.g. "/pq/call".
 func (e *Engine) CallPath() string { return e.callPath }
 
-// SessionHeader is the configured session header name, e.g. "X-PQ-Session".
+// SessionHeader is the configured session header name; empty when the session id travels in the body.
 func (e *Engine) SessionHeader() string { return e.sessionHdr }
 
 // MaxBodySize is the largest accepted tunnelled request, in bytes.
@@ -389,13 +407,10 @@ type Candidate struct {
 	Session *Session
 }
 
-// FindSession returns the key sets of a session, the current token's first. There is more than
-// one only during a token rotation, until the client's first record shows which token it holds.
+// FindSession returns the key set of a session; empty when there is none.
 func (e *Engine) FindSession(ctx context.Context, sid string) ([]Candidate, error) {
-	generations := 1
-	if e.previousTokens != nil {
-		generations = 1 + MaxPreviousTokens
-	}
+	// The handshake envelope has already settled which token the client holds: one key set, one lookup.
+	const generations = 1
 	var found []Candidate
 	for n := 0; n < generations; n++ {
 		key := sessionKey(sid, n)
@@ -410,13 +425,18 @@ func (e *Engine) FindSession(ctx context.Context, sid string) ([]Candidate, erro
 	return found, nil
 }
 
-// Reply is a plaintext JSON answer of the tunnel endpoints: a handshake result or an error.
+// Reply is an answer of the tunnel endpoints outside a record: a sealed handshake answer (Bytes),
+// or a plaintext error (JSON; nil for the bare status when error codes are switched off).
 type Reply struct {
 	Status int
 	JSON   map[string]any
+	Bytes  []byte
 }
 
-func errorReply(status int, code string) *Reply {
+func (e *Engine) errorReply(status int, code string) *Reply {
+	if !e.errorCodes {
+		return &Reply{Status: status}
+	}
 	return &Reply{Status: status, JSON: map[string]any{"error": code}}
 }
 
@@ -427,15 +447,56 @@ func (e *Engine) Hello(ctx context.Context, body []byte, client string) (*Reply,
 	if locked, err := e.locked(ctx, client); err != nil {
 		return nil, err
 	} else if locked {
-		return errorReply(http.StatusTooManyRequests, "locked"), nil
+		return e.errorReply(http.StatusTooManyRequests, "locked"), nil
 	}
 	if !e.handshakeAllowed(client) {
-		return errorReply(http.StatusTooManyRequests, "rate_limited"), nil
+		return e.errorReply(http.StatusTooManyRequests, "rate_limited"), nil
 	}
-	bad := errorReply(http.StatusBadRequest, "bad_request")
+	bad := e.errorReply(http.StatusBadRequest, "bad_request")
+	if len(body) < MinEnvelope {
+		return bad, nil
+	}
+	// The envelope opens only with a token this server accepts; which one tells us the client's token.
+	tokens, err := e.tokens(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var (
+		token    string
+		envelope EnvelopeKeys
+		opened   []byte
+		found    bool
+	)
+	for _, candidate := range tokens {
+		keys, err := DeriveEnvelopeKeys(candidate)
+		if err != nil {
+			return nil, err
+		}
+		if plain, err := OpenEnvelope(keys.C2S, EnvelopeRequestAAD(), body); err == nil {
+			token, envelope, opened, found = candidate, keys, plain, true
+			break
+		}
+	}
+	if !found {
+		if _, err := e.store.RecordFailure(ctx, client, e.lockFor); err != nil {
+			return nil, err
+		}
+		return e.errorReply(http.StatusUnauthorized, "unauthorized"), nil
+	}
+	sealed := func(status int, v map[string]any) (*Reply, error) {
+		text, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		out, err := SealEnvelope(envelope.S2C, EnvelopeResponseAAD(body), PadJSON(text, e.pad))
+		if err != nil {
+			return nil, err
+		}
+		return &Reply{Status: status, Bytes: out}, nil
+	}
 
 	var parsed any
-	dec := json.NewDecoder(bytes.NewReader(body))
+	dec := json.NewDecoder(bytes.NewReader(opened))
 	dec.UseNumber()
 	if err := dec.Decode(&parsed); err != nil {
 		return bad, nil
@@ -472,11 +533,11 @@ func (e *Engine) Hello(ctx context.Context, body []byte, client string) (*Reply,
 		}
 	}
 	if pick == "" {
-		return &Reply{Status: http.StatusUpgradeRequired, JSON: map[string]any{"error": "suite_required", e.fields.Suite: e.allowed[0]}}, nil
+		return sealed(http.StatusUpgradeRequired, map[string]any{"error": "suite_required", e.fields.Suite: e.allowed[0]})
 	}
 	// The client sent the public key of its FIRST preference; if we chose another suite it must resend.
 	if pick != offered[0] {
-		return &Reply{Status: http.StatusUpgradeRequired, JSON: map[string]any{"error": "suite_required", e.fields.Suite: pick}}, nil
+		return sealed(http.StatusUpgradeRequired, map[string]any{"error": "suite_required", e.fields.Suite: pick})
 	}
 	suite := SuiteByID(pick)
 	pkText, _ := req[e.fields.Pk].(string)
@@ -490,28 +551,22 @@ func (e *Engine) Hello(ctx context.Context, body []byte, client string) (*Reply,
 	} else if err != nil {
 		return nil, err
 	}
-	tokens, err := e.tokens(ctx)
-	if err != nil {
-		return nil, err
-	}
-	raw := make([]byte, 16)
+	raw := make([]byte, SIDBytes)
 	if _, err := rand.Read(raw); err != nil {
 		return nil, err
 	}
 	sid := base64.RawURLEncoding.EncodeToString(raw)
-	// One key set per accepted token: the client's first record shows which token it holds.
-	for n, token := range tokens {
-		keys, err := DeriveKeys(suite, shared, token, pk, ct)
-		if err != nil {
-			return nil, err
-		}
-		if err := e.store.Create(ctx, sessionKey(sid, n), Session{Suite: suite.ID, C2S: keys.C2S, S2C: keys.S2C, Chan: keys.Chan}, e.pendingTTL); err != nil {
-			return nil, err
-		}
+	// The envelope has shown which token the client holds: one key set, derived from that token.
+	keys, err := DeriveKeys(suite, shared, token, pk, ct)
+	if err != nil {
+		return nil, err
 	}
-	return &Reply{Status: http.StatusOK, JSON: map[string]any{
+	if err := e.store.Create(ctx, sid, Session{Suite: suite.ID, C2S: keys.C2S, S2C: keys.S2C, Chan: keys.Chan}, e.pendingTTL); err != nil {
+		return nil, err
+	}
+	return sealed(http.StatusOK, map[string]any{
 		e.fields.V: Version, e.fields.Suite: suite.ID, e.fields.Sid: sid, e.fields.Ct: base64.StdEncoding.EncodeToString(ct),
-	}}, nil
+	})
 }
 
 func contains(list []string, s string) bool {
@@ -540,6 +595,8 @@ type CallContext struct {
 	SID     string
 	Counter uint64 // counter of the request record
 	s2c     []byte
+	// compress: the client can read a compressed response and the path is declared compressible.
+	compress bool
 }
 
 // Call is a request recovered from a record.
@@ -551,7 +608,9 @@ type Call struct {
 	Method  string
 	Path    string            // path and query string, starts with a single "/"
 	Headers map[string]string // lower-case names; outer-hop headers already removed
-	Body    json.RawMessage   // compact JSON value, nil when the request has no body
+	Body    json.RawMessage   // compact JSON value, nil when the request has no JSON body
+	// Raw is a body sent as bytes (a file, a multipart form), to hand on unchanged; nil otherwise.
+	Raw []byte
 }
 
 type innerMessage struct {
@@ -559,32 +618,44 @@ type innerMessage struct {
 	P json.RawMessage `json:"p"`
 	B json.RawMessage `json:"b"`
 	H json.RawMessage `json:"h"`
+	Z json.RawMessage `json:"z"`
 }
 
 // Open handles the record of POST {base}/call. It returns either a Call, or a Reply to send in
 // plaintext (401 pq_session, 401 unauthorized, 409 pq_replay, 413 too_large, 429 locked,
 // 400 bad_request). A non-nil error means the store failed.
 func (e *Engine) Open(ctx context.Context, sid string, record []byte, client string) (*Call, *Reply, error) {
+	if e.sessionHdr == "" {
+		// No session header: the session id is the first 16 bytes of the body, the record follows.
+		if len(record) > e.maxBodySize+MinRecord+SIDBytes {
+			return nil, e.errorReply(http.StatusRequestEntityTooLarge, "too_large"), nil
+		}
+		sid = ""
+		if len(record) >= SIDBytes {
+			sid = base64.RawURLEncoding.EncodeToString(record[:SIDBytes])
+			record = record[SIDBytes:]
+		}
+	}
 	if sid == "" || len(sid) > 64 {
-		return nil, errorReply(http.StatusUnauthorized, "pq_session"), nil
+		return nil, e.errorReply(http.StatusUnauthorized, "pq_session"), nil
 	}
 	if locked, err := e.locked(ctx, client); err != nil {
 		return nil, nil, err
 	} else if locked {
-		return nil, errorReply(http.StatusTooManyRequests, "locked"), nil
+		return nil, e.errorReply(http.StatusTooManyRequests, "locked"), nil
 	}
 	if len(record) > e.maxBodySize+MinRecord {
-		return nil, errorReply(http.StatusRequestEntityTooLarge, "too_large"), nil
+		return nil, e.errorReply(http.StatusRequestEntityTooLarge, "too_large"), nil
 	}
 	found, err := e.FindSession(ctx, sid)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(found) == 0 {
-		return nil, errorReply(http.StatusUnauthorized, "pq_session"), nil
+		return nil, e.errorReply(http.StatusUnauthorized, "pq_session"), nil
 	}
 	if len(record) < MinRecord {
-		return nil, errorReply(http.StatusBadRequest, "bad_request"), nil
+		return nil, e.errorReply(http.StatusBadRequest, "bad_request"), nil
 	}
 	var (
 		used    *Candidate
@@ -609,7 +680,7 @@ func (e *Engine) Open(ctx context.Context, sid string, record []byte, client str
 		if _, err := e.store.RecordFailure(ctx, client, e.lockFor); err != nil {
 			return nil, nil, err
 		}
-		return nil, errorReply(http.StatusUnauthorized, "unauthorized"), nil
+		return nil, e.errorReply(http.StatusUnauthorized, "unauthorized"), nil
 	}
 	// The client has shown which token it holds: the key sets of the other tokens are no longer needed.
 	for _, c := range found {
@@ -624,12 +695,13 @@ func (e *Engine) Open(ctx context.Context, sid string, record []byte, client str
 		return nil, nil, err
 	}
 	if !fresh {
-		return nil, errorReply(http.StatusConflict, "pq_replay"), nil
+		return nil, e.errorReply(http.StatusConflict, "pq_replay"), nil
 	}
 	call := &Call{Ctx: &CallContext{SID: used.Key, Counter: counter, s2c: used.Session.S2C}}
 
 	var msg innerMessage
-	if json.Unmarshal(plain, &msg) != nil {
+	head, raw, err := Unframe(plain)
+	if err != nil || json.Unmarshal(head, &msg) != nil {
 		call.Invalid = true
 		return call, nil, nil
 	}
@@ -670,12 +742,19 @@ func (e *Engine) Open(ctx context.Context, sid string, record []byte, client str
 			}
 		}
 	}
-	if !isNull(msg.B) {
+	if raw != nil {
+		call.Raw = raw
+	} else if !isNull(msg.B) {
 		var compact bytes.Buffer
 		if json.Compact(&compact, msg.B) == nil {
 			call.Body = compact.Bytes()
 		}
 	}
+	bare := path
+	if i := strings.IndexByte(bare, '?'); i >= 0 {
+		bare = bare[:i]
+	}
+	call.Ctx.compress = bytes.Equal(bytes.TrimSpace(msg.Z), []byte("1")) && e.compress.Match(bare)
 	return call, nil, nil
 }
 
@@ -717,9 +796,26 @@ func (e *Engine) SealWithHeaders(ctx context.Context, cc *CallContext, status in
 	var plain bytes.Buffer
 	plain.WriteString(`{"s":`)
 	plain.WriteString(strconv.Itoa(status))
-	if value := bodyValue(body); value != nil {
+	// JSON as its value, text as a string; a file or an image as the bytes themselves, behind the head.
+	var raw []byte
+	contentType := ""
+	for name, values := range headers {
+		if strings.EqualFold(name, "Content-Type") && len(values) > 0 {
+			contentType = values[0]
+		}
+	}
+	switch kind := kindOf(contentType, body); {
+	case len(body) == 0:
+	case kind == bodyBytes:
+		raw = body
+	case kind == bodyText:
 		plain.WriteString(`,"b":`)
-		plain.Write(value)
+		plain.Write(jsonString(string(body)))
+	default:
+		if value := bodyValue(body); value != nil {
+			plain.WriteString(`,"b":`)
+			plain.Write(value)
+		}
 	}
 	if len(headers) > 0 {
 		merged := map[string][]string{}
@@ -763,7 +859,14 @@ func (e *Engine) SealWithHeaders(ctx context.Context, cc *CallContext, status in
 	if n == 0 {
 		return nil, ErrSessionGone
 	}
-	return SealRecord(cc.s2c, n, ResponseAAD(cc.Counter), PadJSON(plain.Bytes(), e.pad))
+	message := plain.Bytes()
+	if raw != nil {
+		message = Frame(message, raw)
+	}
+	if cc.compress {
+		message = Deflate(message)
+	}
+	return SealRecord(cc.s2c, n, ResponseAAD(cc.Counter), PadJSON(message, e.pad))
 }
 
 func jsonString(s string) []byte {
@@ -822,9 +925,13 @@ func (e *Engine) CORSHeaders(origin string) map[string]string {
 // preflightHeaders are the CORS preflight answer headers; the allowed request header reflects
 // the configured session header name.
 func (e *Engine) preflightHeaders() map[string]string {
+	allowed := "Content-Type"
+	if e.sessionHdr != "" {
+		allowed += ", " + e.sessionHdr
+	}
 	return map[string]string{
 		"Access-Control-Allow-Methods": "POST",
-		"Access-Control-Allow-Headers": "Content-Type, " + e.sessionHdr,
+		"Access-Control-Allow-Headers": allowed,
 		"Access-Control-Max-Age":       "600",
 	}
 }

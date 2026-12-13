@@ -50,6 +50,9 @@ type Config struct {
 	Pad                int      // padding block of response records; 0 = no padding
 	OuterHeaders       []string // response headers left on the outer response
 	HandshakeLimit     int      // handshakes per client and minute; 0 = no limit
+	ErrorCodes         bool     // false: tunnel errors are a bare status, no code
+	InheritHeaders     bool     // false: only headers sent inside the record reach the upstream
+	Compress           []string // patterns of paths whose responses are compressed before sealing
 	ShowVersion        bool
 	HealthCheck        bool // -healthcheck: probe a running instance and exit
 }
@@ -155,7 +158,10 @@ func Load(args []string, getenv func(string) string, readFile func(string) ([]by
 	c := &Config{}
 	var upstream, tokenFile, secretFile, origins, trusted string
 	var maxBody, maxResponse int64
-	var outerHeaders string
+	var outerHeaders, compress string
+	fs.BoolVar(&c.ErrorCodes, "error-codes", b("VEILGATE_ERROR_CODES", true), "name the error in plaintext tunnel errors; false answers with the status alone (VEILGATE_ERROR_CODES)")
+	fs.BoolVar(&c.InheritHeaders, "inherit-headers", b("VEILGATE_INHERIT_HEADERS", true), "pass the outer request's headers (cookies included) to the upstream; false passes only those sent inside the record (VEILGATE_INHERIT_HEADERS)")
+	fs.StringVar(&compress, "compress", envString(getenv, "VEILGATE_COMPRESS", ""), "comma-separated path patterns whose responses are compressed before sealing; never paths that mix a secret with attacker-chosen input (VEILGATE_COMPRESS)")
 	fs.IntVar(&c.Pad, "pad", int(n("VEILGATE_PAD", 256)), "pad response records to a multiple of this many bytes; 0 turns padding off (VEILGATE_PAD)")
 	fs.StringVar(&outerHeaders, "outer-headers", envString(getenv, "VEILGATE_OUTER_HEADERS", "Set-Cookie"), "comma-separated upstream response headers left on the outer response, - for none; the rest travel inside the record (VEILGATE_OUTER_HEADERS)")
 	fs.IntVar(&c.HandshakeLimit, "handshake-limit", int(n("VEILGATE_HANDSHAKE_LIMIT", 120)), "handshakes per client and minute before 429; 0 disables (VEILGATE_HANDSHAKE_LIMIT)")
@@ -165,7 +171,7 @@ func Load(args []string, getenv func(string) string, readFile func(string) ([]by
 	fs.StringVar(&c.BasePath, "base-path", envString(getenv, "VEILGATE_BASE_PATH", "/pq"), "path prefix of the tunnel endpoints (VEILGATE_BASE_PATH)")
 	fs.StringVar(&c.OpenPath, "open-path", envString(getenv, "VEILGATE_OPEN_PATH", "/open"), "plaintext handshake segment appended to the base path (VEILGATE_OPEN_PATH)")
 	fs.StringVar(&c.CallPath, "call-path", envString(getenv, "VEILGATE_CALL_PATH", "/call"), "record segment appended to the base path (VEILGATE_CALL_PATH)")
-	fs.StringVar(&c.SessionHeader, "session-header", envString(getenv, "VEILGATE_SESSION_HEADER", "X-PQ-Session"), "session header name, compared case-insensitively (VEILGATE_SESSION_HEADER)")
+	fs.StringVar(&c.SessionHeader, "session-header", envString(getenv, "VEILGATE_SESSION_HEADER", ""), "request header that carries the session id; empty: the id leads the call body (VEILGATE_SESSION_HEADER)")
 	fs.StringVar(&c.FieldV, "field-v", envString(getenv, "VEILGATE_FIELD_V", "v"), "handshake JSON member for the version (VEILGATE_FIELD_V)")
 	fs.StringVar(&c.FieldSuites, "field-suites", envString(getenv, "VEILGATE_FIELD_SUITES", "suites"), "handshake JSON member for the offered suites (VEILGATE_FIELD_SUITES)")
 	fs.StringVar(&c.FieldSuite, "field-suite", envString(getenv, "VEILGATE_FIELD_SUITE", "suite"), "handshake JSON member for the chosen suite (VEILGATE_FIELD_SUITE)")
@@ -209,6 +215,7 @@ func Load(args []string, getenv func(string) string, readFile func(string) ([]by
 	previous, err := secret(getenv, readFile, "VEILGATE_PREVIOUS_TOKENS", "")
 	note(err)
 	c.PreviousTokens = splitList(strings.ReplaceAll(previous, "\n", ","))
+	c.Compress = splitList(compress)
 	c.OuterHeaders = []string{}
 	if outerHeaders != "-" {
 		c.OuterHeaders = append(c.OuterHeaders, splitList(outerHeaders)...)

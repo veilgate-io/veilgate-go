@@ -29,7 +29,7 @@ func app() http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"method": r.Method, "path": r.URL.Path, "query": r.URL.RawQuery, "uri": r.RequestURI,
 			"auth": r.Header.Get("Authorization"), "contentType": r.Header.Get("Content-Type"),
-			"contentLength": r.ContentLength, "session": r.Header.Get(veilgate.SessionHeader),
+			"contentLength": r.ContentLength, "session": r.Header.Get("X-Tunnel-Id"),
 			"host": r.Host, "body": string(body), "tunnelled": veilgate.Tunnelled(r),
 		})
 	})
@@ -99,7 +99,7 @@ func TestHappyPathBothSuites(t *testing.T) {
 			in, err := c.Call(testclient.Message{
 				M: "post", P: "/api/echo?x=1&y=%20z",
 				B: map[string]any{"hello": "세계", "n": 42},
-				H: map[string]string{"Authorization": "Bearer abc", "Host": "evil.example", "X-PQ-Session": "spoof", "Content-Length": "999"},
+				H: map[string]string{"Authorization": "Bearer abc", "Host": "evil.example", "Content-Length": "999"},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -250,13 +250,14 @@ func TestReplayIs409(t *testing.T) {
 func TestBadTokenIs401AndBurnsTheSession(t *testing.T) {
 	srv := serve(t, veilgate.Options{})
 	c := &testclient.Client{BaseURL: srv.URL, Token: "not-the-token"}
-	if res, err := c.Hello(); err != nil || res.Status != http.StatusOK {
-		t.Fatalf("hello must succeed whatever the token: %v", err)
+	// The handshake is sealed with the token: without it there is no session at all.
+	res, err := c.Hello()
+	if err != nil || res.Status != http.StatusUnauthorized || res.JSON["error"] != "unauthorized" {
+		t.Fatalf("a handshake with the wrong token: %v %v", res, err)
 	}
-	_, err := c.Call(testclient.Message{P: "/public"})
-	wantStatus(t, err, http.StatusUnauthorized, "unauthorized")
-	_, err = c.Call(testclient.Message{P: "/public"})
-	wantStatus(t, err, http.StatusUnauthorized, "pq_session") // a never-authenticated session is gone
+	if c.SID != "" {
+		t.Fatal("no session should have been issued")
+	}
 }
 
 func TestTamperingKeepsAnAuthenticatedSession(t *testing.T) {
@@ -285,9 +286,6 @@ func TestSessionErrors(t *testing.T) {
 	_, err := c.Call(testclient.Message{P: "/public"})
 	wantStatus(t, err, http.StatusUnauthorized, "pq_session")
 	c.SID = ""
-	_, err = c.Call(testclient.Message{P: "/public"})
-	wantStatus(t, err, http.StatusUnauthorized, "pq_session")
-	c.SID = strings.Repeat("a", 65)
 	_, err = c.Call(testclient.Message{P: "/public"})
 	wantStatus(t, err, http.StatusUnauthorized, "pq_session")
 
@@ -327,6 +325,34 @@ func postJSON(t *testing.T, url, body string) (int, map[string]any) {
 	return res.StatusCode, m
 }
 
+// postSealed sends a handshake body inside the envelope of the given token and opens the answer
+// when it is sealed (200, 426).
+func postSealed(t *testing.T, url, tok, body string) (int, map[string]any) {
+	t.Helper()
+	keys, err := veilgate.DeriveEnvelopeKeys(tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := veilgate.SealEnvelope(keys.C2S, veilgate.EnvelopeRequestAAD(), []byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.Post(url, "application/octet-stream", bytes.NewReader(request))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(res.Body)
+	if res.StatusCode == http.StatusOK || res.StatusCode == http.StatusUpgradeRequired {
+		if raw, err = veilgate.OpenEnvelope(keys.S2C, veilgate.EnvelopeResponseAAD(request), raw); err != nil {
+			t.Fatalf("the handshake answer does not open: %v", err)
+		}
+	}
+	var m map[string]any
+	_ = json.Unmarshal(raw, &m)
+	return res.StatusCode, m
+}
+
 func TestHelloRejectsMalformedRequests(t *testing.T) {
 	srv := serve(t, veilgate.Options{})
 	kp, _ := veilgate.SuiteByID(veilgate.SuiteHybrid1024).GenerateKeyPair()
@@ -335,23 +361,30 @@ func TestHelloRejectsMalformedRequests(t *testing.T) {
 		"not json":         "{",
 		"null":             "null",
 		"array":            "[]",
-		"wrong version":    `{"v":2,"suites":["hybrid-768"],"pk":""}`,
-		"version string":   `{"v":"1","suites":["hybrid-768"],"pk":""}`,
-		"no suites":        `{"v":1,"pk":""}`,
-		"empty pk":         `{"v":1,"suites":["hybrid-768"],"pk":""}`,
-		"pk not a string":  `{"v":1,"suites":["hybrid-768"],"pk":7}`,
-		"pk of other size": `{"v":1,"suites":["hybrid-768"],"pk":"` + wrongSuiteKey + `"}`,
+		"wrong version":    `{"v":1,"suites":["hybrid-768"],"pk":""}`,
+		"version string":   `{"v":"2","suites":["hybrid-768"],"pk":""}`,
+		"no suites":        `{"v":2,"pk":""}`,
+		"empty pk":         `{"v":2,"suites":["hybrid-768"],"pk":""}`,
+		"pk not a string":  `{"v":2,"suites":["hybrid-768"],"pk":7}`,
+		"pk of other size": `{"v":2,"suites":["hybrid-768"],"pk":"` + wrongSuiteKey + `"}`,
 	} {
-		if status, m := postJSON(t, srv.URL+"/pq/open", body); status != http.StatusBadRequest || m["error"] != "bad_request" {
+		if status, m := postSealed(t, srv.URL+"/pq/open", token, body); status != http.StatusBadRequest || m["error"] != "bad_request" {
 			t.Errorf("%s: %d %v", name, status, m)
 		}
 	}
-	status, m := postJSON(t, srv.URL+"/pq/open", `{"v":1,"suites":["rot13"],"pk":""}`)
+	// Shorter than an envelope: malformed. A full-length body that does not open: not our token.
+	if status, m := postJSON(t, srv.URL+"/pq/open", `{"v":2}`); status != http.StatusBadRequest || m["error"] != "bad_request" {
+		t.Errorf("a body too short to be an envelope: %d %v", status, m)
+	}
+	if status, m := postJSON(t, srv.URL+"/pq/open", `{"v":2,"suites":["hybrid-768"],"pk":""}`); status != http.StatusUnauthorized || m["error"] != "unauthorized" {
+		t.Errorf("a plaintext handshake: %d %v", status, m)
+	}
+	status, m := postSealed(t, srv.URL+"/pq/open", token, `{"v":2,"suites":["rot13"],"pk":""}`)
 	if status != http.StatusUpgradeRequired || m["error"] != "suite_required" || m["suite"] != veilgate.SuiteHybrid768 {
 		t.Errorf("unknown suite: %d %v", status, m)
 	}
-	big := `{"v":1,"suites":["hybrid-768"],"pk":"` + strings.Repeat("A", veilgate.MaxHelloBytes) + `"}`
-	if status, m := postJSON(t, srv.URL+"/pq/open", big); status != http.StatusRequestEntityTooLarge || m["error"] != "too_large" {
+	big := `{"v":2,"suites":["hybrid-768"],"pk":"` + strings.Repeat("A", veilgate.MaxHelloBytes) + `"}`
+	if status, m := postSealed(t, srv.URL+"/pq/open", token, big); status != http.StatusRequestEntityTooLarge || m["error"] != "too_large" {
 		t.Errorf("oversized hello: %d %v", status, m)
 	}
 }
@@ -364,11 +397,9 @@ func TestLockoutIs429(t *testing.T) {
 	}
 	for i := range 3 {
 		bad := &testclient.Client{BaseURL: srv.URL, Token: "guess"}
-		if res, err := bad.Hello(); err != nil || res.Status != http.StatusOK {
-			t.Fatalf("hello %d: %v", i, err)
+		if res, err := bad.Hello(); err != nil || res.Status != http.StatusUnauthorized || res.JSON["error"] != "unauthorized" {
+			t.Fatalf("hello %d: %v %v", i, res, err)
 		}
-		_, err := bad.Call(testclient.Message{P: "/public"})
-		wantStatus(t, err, http.StatusUnauthorized, "unauthorized")
 	}
 	// The address is locked: no handshake, and no calls even on a good session.
 	res, err := (&testclient.Client{BaseURL: srv.URL, Token: token}).Hello()
@@ -386,9 +417,9 @@ func TestLockoutIsPerClientAndCanBeDisabled(t *testing.T) {
 	key := func(r *http.Request) string { return r.Header.Get("Origin") }
 	srv := serve(t, veilgate.Options{Lockout: veilgate.Lockout{MaxFailures: 1}, ClientKey: key})
 	bad := &testclient.Client{BaseURL: srv.URL, Token: "guess", Origin: "https://a.example"}
-	_, _ = bad.Hello()
-	_, err := bad.Call(testclient.Message{P: "/public"})
-	wantStatus(t, err, http.StatusUnauthorized, "unauthorized")
+	if res, _ := bad.Hello(); res.Status != http.StatusUnauthorized {
+		t.Fatalf("a wrong token should be refused, got %d", res.Status)
+	}
 	if res, _ := bad.Hello(); res.Status != http.StatusTooManyRequests {
 		t.Fatalf("client a should be locked, got %d", res.Status)
 	}
@@ -400,9 +431,9 @@ func TestLockoutIsPerClientAndCanBeDisabled(t *testing.T) {
 	off := serve(t, veilgate.Options{Lockout: veilgate.Lockout{MaxFailures: -1}})
 	for range 15 {
 		c := &testclient.Client{BaseURL: off.URL, Token: "guess"}
-		_, _ = c.Hello()
-		_, err := c.Call(testclient.Message{P: "/public"})
-		wantStatus(t, err, http.StatusUnauthorized, "unauthorized")
+		if res, _ := c.Hello(); res.Status != http.StatusUnauthorized {
+			t.Fatalf("with the lockout off a wrong token is still just refused, got %d", res.Status)
+		}
 	}
 }
 
@@ -444,7 +475,7 @@ func TestProtectedPathsAre403InPlaintext(t *testing.T) {
 		return res.StatusCode, string(body)
 	}
 	for _, path := range []string{"/auth/login", "/auth", "/auth/login?x=1", "/auth%2Flogin", "/%61uth/login", "/public/../auth/login"} {
-		if status, body := get(path); status != http.StatusForbidden || !strings.Contains(body, "tunnel_required") {
+		if status, body := get(path); status != http.StatusForbidden || body != "" {
 			t.Errorf("plaintext %s: %d %s", path, status, body)
 		}
 	}
@@ -477,7 +508,7 @@ func TestCORS(t *testing.T) {
 	res := preflight("https://app.example")
 	want := map[string]string{
 		"Access-Control-Allow-Origin": "https://app.example", "Access-Control-Allow-Credentials": "true", "Vary": "Origin",
-		"Access-Control-Allow-Methods": "POST", "Access-Control-Allow-Headers": "Content-Type, X-PQ-Session", "Access-Control-Max-Age": "600",
+		"Access-Control-Allow-Methods": "POST", "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "600",
 	}
 	if res.StatusCode != http.StatusNoContent {
 		t.Fatalf("preflight status %d", res.StatusCode)
@@ -621,7 +652,7 @@ func TestCustomHandshakeProfile(t *testing.T) {
 	}
 
 	// The custom server rejects a default-named handshake (it looks for "ver", not "v").
-	if status, m := postJSON(t, srv.URL+"/pq/x/start", `{"v":1,"suites":["hybrid-1024"],"pk":""}`); status != http.StatusBadRequest || m["error"] != "bad_request" {
+	if status, m := postSealed(t, srv.URL+"/pq/x/start", token, `{"v":2,"suites":["hybrid-1024"],"pk":""}`); status != http.StatusBadRequest || m["error"] != "bad_request" {
 		t.Fatalf("default-named handshake should be bad_request: %d %v", status, m)
 	}
 	// And the renamed default open path does not exist on this server.

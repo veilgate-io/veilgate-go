@@ -9,7 +9,7 @@ import (
 
 // Channels (SPEC §13): a WebSocket carried inside the tunnel.
 //
-//	keys    okm = HKDF-SHA256(ikm = chan, salt = sn ‖ cn, info = "veilgate v1 ws", 64)
+//	keys    okm = HKDF-SHA256(ikm = chan, salt = sn ‖ cn, info = "veilgate v2 ws", 64)
 //	        c2s = okm[0..32)   s2c = okm[32..64)
 //	record  as in §3; AAD "wsc" (client → server) or "wss" (server → client). Counters start at 1
 //	        and go up by exactly 1 per record.
@@ -55,7 +55,7 @@ func DeriveChannelKeys(channel, serverNonce, clientNonce []byte) (ChannelKeys, e
 		return ChannelKeys{}, errors.New("veilgate: bad channel nonce")
 	}
 	salt := append(append(make([]byte, 0, 2*ChannelNonce), serverNonce...), clientNonce...)
-	okm, err := hkdf.Key(sha256.New, channel, salt, "veilgate v1 ws", 64)
+	okm, err := hkdf.Key(sha256.New, channel, salt, "veilgate v2 ws", 64)
 	if err != nil {
 		return ChannelKeys{}, err
 	}

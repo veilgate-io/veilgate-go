@@ -97,10 +97,13 @@ flag, and are never logged.
 | `VEILGATE_UPSTREAM` | `-upstream` | — | Where restored requests go, e.g. `http://127.0.0.1:8080`. A path prefix is allowed. Required unless disabled. |
 | `VEILGATE_LISTEN` | `-listen` | `127.0.0.1:8787` | Listen address. |
 | `VEILGATE_BASE_PATH` | `-base-path` | `/pq` | Prefix of the open and call endpoints. |
-| `VEILGATE_OPEN_PATH` | `-open-path` | `/open` | Plaintext handshake segment appended to the base path (full path `/pq/open`). |
+| `VEILGATE_OPEN_PATH` | `-open-path` | `/open` | Handshake segment appended to the base path (full path `/pq/open`). |
 | `VEILGATE_CALL_PATH` | `-call-path` | `/call` | Record segment appended to the base path (full path `/pq/call`). |
-| `VEILGATE_SESSION_HEADER` | `-session-header` | `X-PQ-Session` | Session header name, compared case-insensitively. |
-| `VEILGATE_FIELD_V` | `-field-v` | `v` | Handshake JSON member for the protocol version (value stays `1`). |
+| `VEILGATE_SESSION_HEADER` | `-session-header` | — | Request header that carries the session id. Empty (the default): the id is the first 16 bytes of each call body and there is no header. |
+| `VEILGATE_ERROR_CODES` | `-error-codes` | `true` | `false` answers the tunnel's own errors with the status and an empty body. |
+| `VEILGATE_INHERIT_HEADERS` | `-inherit-headers` | `true` | `false` passes the upstream only the headers the client sent inside the tunnel; cookies of the outer request are dropped. |
+| `VEILGATE_COMPRESS` | `-compress` | — | Comma-separated path patterns whose responses are compressed before they are encrypted. Never paths whose response mixes a secret with caller-chosen input (BREACH). |
+| `VEILGATE_FIELD_V` | `-field-v` | `v` | Handshake JSON member for the protocol version (value stays `2`). |
 | `VEILGATE_FIELD_SUITES` | `-field-suites` | `suites` | Handshake JSON member for the offered suites (request). |
 | `VEILGATE_FIELD_SUITE` | `-field-suite` | `suite` | Handshake JSON member for the chosen suite (response and `426`). |
 | `VEILGATE_FIELD_PK` | `-field-pk` | `pk` | Handshake JSON member for the base64 public key (request). |
@@ -242,16 +245,18 @@ systemd unit that receives the secrets as credentials, and
 - The headers the client put inside the tunnel (for example `Authorization`), on top of the
   outer request's headers (cookies, `User-Agent`, `X-Forwarded-*`). Headers that describe the
   outer hop — `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Accept-Encoding`,
-  and the session header (`X-PQ-Session` by default) — cannot be set from inside the tunnel.
+  and the session header, if one is configured — cannot be set from inside the tunnel. A body
+  that is not JSON (a file, a multipart form) is passed on byte for byte.
 - The internal header, when configured. Hop-by-hop headers are removed in both directions.
 
-The upstream's status and body return inside the record: a JSON body as JSON, anything else as
-a string. Redirects are not followed; they are returned to the client as they are. Upstream
-response headers are copied onto the outer response (so `Set-Cookie` works) and are **not**
-part of the encrypted record — keep sensitive data in the body.
+The upstream's status and body return inside the record: JSON as JSON, text as a string, anything
+else (a file, an image) as the bytes it is. Redirects are not followed; they are returned to the client as they are. Upstream
+response headers travel inside the record; only `Set-Cookie` (or what `VEILGATE_OUTER_HEADERS` names)
+stays on the outer response, because a browser stores a cookie only from a real header.
 
-A response must fit in one record: streaming responses (SSE, large downloads) do not go
-through the tunnel. Serve those on paths the client sends outside it.
+A response must fit in one record, whatever its type (JSON, text, a file): it is held in memory
+once, up to `VEILGATE_MAX_RESPONSE_SIZE`. Responses that never end (SSE) do not go through the
+tunnel; serve those on paths the client sends outside it.
 
 ## Endpoints and status codes
 
@@ -285,7 +290,7 @@ func main() {
 
 	protect := veilgate.Middleware(veilgate.Options{
 		Token:          os.Getenv("VEILGATE_TOKEN"),
-		ProtectedPaths: []string{"/auth/**"},           // 403 tunnel_required in plaintext
+		ProtectedPaths: []string{"/auth/**"},           // a bare 403 in plaintext
 		Enabled:        veilgate.Bool(os.Getenv("VEILGATE_ENABLED") != "false"),
 	})
 	log.Fatal(http.ListenAndServe("127.0.0.1:8080", protect(mux)))
@@ -297,14 +302,13 @@ ordinary request; whatever they write is buffered and returned as one sealed rec
 `veilgate.Tunnelled(r)` tells a handler whether the request came through the tunnel.
 
 `Options` mirrors the JavaScript server: `Enabled`, `Token` or `TokenFunc`, `BasePath`,
-`OpenPath` (default `/open`), `CallPath` (default `/call`), `SessionHeader` (default
-`X-PQ-Session`), `Fields` (rename the handshake JSON members `v`/`suites`/`suite`/`pk`/`sid`/`ct`),
+`OpenPath` (default `/open`), `CallPath` (default `/call`), `SessionHeader` (default none: the
+session id leads the call body), `ErrorCodes`, `InheritHeaders`, `Compress`, `Fields` (rename the handshake JSON members `v`/`suites`/`suite`/`pk`/`sid`/`ct`),
 `MinLevel`, `ProtectedPaths` (`/auth/**` is `/auth` and everything below it, `*` is one path
 segment), `Store`, `SessionTTL`, `PendingTTL`, `SeenMax`, `MaxBodySize`, `Lockout`, `CORS`,
 `ClientKey`, `PreviousTokens` (token rotation), `HandshakeLimit` (default 120 per minute and
 client, answered `429 rate_limited`), `Pad` (default 256 bytes, negative for none) and
-`OuterHeaders` (default `Set-Cookie`; every other response header travels inside the record). `OpenPath`, `CallPath`, `SessionHeader` and `Fields` only change how the plaintext
-handshake looks on the wire; the client must be configured to match. Behind a reverse proxy set
+`OuterHeaders` (default `Set-Cookie`; every other response header travels inside the record). `OpenPath`, `CallPath`, `SessionHeader` and `Fields` only change names on the wire; the client must be configured to match. Behind a reverse proxy set
 `ClientKey` to return the client address your proxy reports, otherwise every client shares one
 lockout counter.
 
