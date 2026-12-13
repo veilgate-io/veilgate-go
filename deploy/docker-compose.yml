@@ -1,0 +1,68 @@
+# Caddy + veilgate-proxy + a demo application.
+#
+#   printf 'VEILGATE_INTERNAL_SECRET=%s\n' "$(openssl rand -base64 32)" > .env
+#   openssl rand -base64 32 > veilgate-token.txt && chmod 0644 veilgate-token.txt
+#   docker compose up
+#
+# Then https://localhost/ serves the demo application, https://localhost/pq/ is the tunnel, and
+# https://localhost/auth/... answers 403 unless the request comes through the tunnel.
+# Clients (@veilgate-io/client) use the content of veilgate-token.txt as their token.
+#
+# The token file is mounted as a secret and must be readable by the container user (uid 65532),
+# hence 0644 here; with Docker Swarm or Kubernetes use their secret stores instead.
+
+services:
+  web:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SITE_ADDRESS: localhost
+      VEILGATE_PROXY_ADDR: veilgate-proxy:8787
+      APP_ADDR: app:80
+      INTERNAL_BIND: 0.0.0.0          # reachable on the compose network only; 8081 is not published
+      VEILGATE_INTERNAL_SECRET: ${VEILGATE_INTERNAL_SECRET:?set VEILGATE_INTERNAL_SECRET in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      - veilgate-proxy
+      - app
+
+  veilgate-proxy:
+    image: ghcr.io/veilgate-io/veilgate-proxy:latest
+    # build: ..                        # or build the image from this repository
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      VEILGATE_ENABLED: "true"         # "false" switches the tunnel off in this environment
+      VEILGATE_LISTEN: 0.0.0.0:8787    # not published: only the web server reaches it
+      VEILGATE_UPSTREAM: http://web:8081
+      VEILGATE_TOKEN_FILE: /run/secrets/veilgate_token
+      VEILGATE_INTERNAL_SECRET: ${VEILGATE_INTERNAL_SECRET:?set VEILGATE_INTERNAL_SECRET in .env}
+      # The web server reaches the proxy from the compose network: believe its X-Forwarded-For.
+      VEILGATE_TRUSTED_PROXIES: 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+    secrets:
+      - veilgate_token
+    healthcheck:
+      test: ["CMD", "/veilgate-proxy", "-healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # Stand-in for your backend: echoes the request it received.
+  app:
+    image: traefik/whoami:latest
+    restart: unless-stopped
+
+secrets:
+  veilgate_token:
+    file: ./veilgate-token.txt
+
+volumes:
+  caddy_data:

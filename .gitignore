@@ -1,0 +1,22 @@
+# Binaries
+/veilgate-proxy
+/veilgate-proxy.exe
+*.exe
+*.test
+/dist/
+
+# Test and tool output
+*.out
+coverage.*
+
+# Local secrets and environment files
+.env
+*.env
+veilgate-token.txt
+/deploy/veilgate-token.txt
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

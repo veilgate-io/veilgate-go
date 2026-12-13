@@ -1,0 +1,71 @@
+# Caddy 2 in front of veilgate-proxy.
+#
+#   browser ──TLS──> caddy :443 ──/pq/──> veilgate-proxy 127.0.0.1:8787
+#                      ▲                          │ restored plain request
+#                      └────── :8081 <────────────┘  + X-Veilgate-Internal: <secret>
+#                      │
+#                      └──> your application 127.0.0.1:8080
+#
+# veilgate-proxy sends the restored requests back to Caddy on an internal listener, so they
+# take the same routing as every other request. The secret header is what makes a path
+# tunnel-only.
+#
+# Environment (Caddy reads {$NAME} when it loads this file):
+#   VEILGATE_INTERNAL_SECRET   required; the same value veilgate-proxy has
+#   SITE_ADDRESS               default example.com
+#   VEILGATE_PROXY_ADDR        default 127.0.0.1:8787
+#   APP_ADDR                   default 127.0.0.1:8080
+#   INTERNAL_BIND              default 127.0.0.1 (docker-compose.yml sets 0.0.0.0 on a private network)
+#
+# veilgate-proxy environment for this file:
+#   VEILGATE_UPSTREAM=http://127.0.0.1:8081
+#   VEILGATE_INTERNAL_SECRET=<the same value>
+
+{
+	servers {
+		# Believe X-Forwarded-For only from veilgate-proxy (loopback / private network), so the
+		# internal listener sees the real client address.
+		trusted_proxies static private_ranges
+	}
+}
+
+(veilgate_routes) {
+	# Tunnel-only paths: a request without the secret header is plaintext and is refused.
+	@plaintext_on_tunnel_only {
+		path /auth /auth/* /account /account/*
+		not header X-Veilgate-Internal {$VEILGATE_INTERNAL_SECRET}
+	}
+
+	# "route" keeps the order as written.
+	route {
+		header @plaintext_on_tunnel_only Content-Type application/json
+		respond @plaintext_on_tunnel_only `{"error":"tunnel_required"}` 403
+
+		# The tunnel endpoints: POST /pq/hello and POST /pq/call. Caddy sets X-Forwarded-For
+		# to the client address; veilgate-proxy keys its lockout by it.
+		reverse_proxy /pq/* {$VEILGATE_PROXY_ADDR:127.0.0.1:8787}
+
+		# Everything else goes to the application, both ways.
+		reverse_proxy {$APP_ADDR:127.0.0.1:8080} {
+			# The secret stops here; the application never sees it.
+			header_up -X-Veilgate-Internal
+		}
+	}
+}
+
+{$SITE_ADDRESS:example.com} {
+	request_body {
+		max_size 2MB
+	}
+	import veilgate_routes
+}
+
+# Where veilgate-proxy forwards to. Plain HTTP, never published.
+http://:8081 {
+	bind {$INTERNAL_BIND:127.0.0.1}
+	import veilgate_routes
+}
+
+# To switch Veilgate off in one environment: set VEILGATE_ENABLED=false on veilgate-proxy (or
+# do not run it), remove the two @plaintext_on_tunnel_only lines in the route block, and
+# configure the client with enabled: false.

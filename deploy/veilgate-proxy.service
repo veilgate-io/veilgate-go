@@ -1,0 +1,65 @@
+# systemd unit for veilgate-proxy.
+#
+#   install -m 0755 veilgate-proxy /usr/local/bin/veilgate-proxy
+#   install -d -m 0700 /etc/veilgate
+#   openssl rand -base64 32 > /etc/veilgate/token             # the token your clients use
+#   openssl rand -base64 32 > /etc/veilgate/internal-secret   # the value your web server checks
+#   chmod 0600 /etc/veilgate/token /etc/veilgate/internal-secret
+#   cp veilgate-proxy.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now veilgate-proxy
+#
+# Settings that are not secret can also go in /etc/veilgate/proxy.env (NAME=value lines).
+
+[Unit]
+Description=Veilgate proxy (post-quantum application-layer tunnel)
+Documentation=https://github.com/veilgate-io/veilgate-go
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/veilgate-proxy
+Restart=on-failure
+RestartSec=2s
+
+Environment=VEILGATE_LISTEN=127.0.0.1:8787
+Environment=VEILGATE_UPSTREAM=http://127.0.0.1:8081
+Environment=VEILGATE_ENABLED=true
+EnvironmentFile=-/etc/veilgate/proxy.env
+
+# Secrets are handed over as credentials: readable by this service only, never in the
+# environment or on the command line.
+LoadCredential=token:/etc/veilgate/token
+LoadCredential=internal-secret:/etc/veilgate/internal-secret
+Environment=VEILGATE_TOKEN_FILE=%d/token
+Environment=VEILGATE_INTERNAL_SECRET_FILE=%d/internal-secret
+
+# Sandboxing: an unprivileged throwaway user, nothing writable, loopback sockets only.
+# If the upstream is on another host, add its network to IPAddressAllow.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+IPAddressDeny=any
+IPAddressAllow=localhost
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
