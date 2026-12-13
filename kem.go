@@ -187,7 +187,7 @@ func (s *Suite) KeyPairFromSeed(seed []byte) (*KeyPair, error) {
 // Suite returns the suite the key pair belongs to.
 func (k *KeyPair) Suite() *Suite { return k.suite }
 
-// PublicKey returns the bytes sent as "pk" in the hello request.
+// PublicKey returns the bytes sent as the public-key member of the open request.
 func (k *KeyPair) PublicKey() []byte { return append([]byte(nil), k.public...) }
 
 // Decapsulate recovers the shared secret from the server's ciphertext.

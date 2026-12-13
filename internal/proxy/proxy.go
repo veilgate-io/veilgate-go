@@ -38,15 +38,27 @@ func New(cfg *Config, logger *slog.Logger) (*Proxy, error) {
 	p := &Proxy{cfg: cfg, log: logger}
 	var err error
 	p.engine, err = veilgate.New(veilgate.Options{
-		Enabled:     veilgate.Bool(cfg.Enabled),
-		Token:       cfg.Token,
-		BasePath:    cfg.BasePath,
+		Enabled:       veilgate.Bool(cfg.Enabled),
+		Token:         cfg.Token,
+		BasePath:      cfg.BasePath,
+		OpenPath:      cfg.OpenPath,
+		CallPath:      cfg.CallPath,
+		SessionHeader: cfg.SessionHeader,
+		Fields: veilgate.Fields{
+			V: cfg.FieldV, Suites: cfg.FieldSuites, Suite: cfg.FieldSuite,
+			Pk: cfg.FieldPk, Sid: cfg.FieldSid, Ct: cfg.FieldCt,
+		},
 		MinLevel:    cfg.MinLevel,
 		MaxBodySize: cfg.MaxBodySize,
 		SessionTTL:  cfg.SessionTTL,
 		Lockout:     veilgate.Lockout{MaxFailures: cfg.LockoutMaxFailures, Duration: cfg.LockoutDuration},
 		CORS:        veilgate.CORS{AllowedOrigins: cfg.AllowedOrigins, AllowCredentials: cfg.AllowCredentials},
 		ClientKey:   p.ClientIP,
+
+		PreviousTokens: cfg.PreviousTokens,
+		Pad:            zeroOff(cfg.Pad),
+		OuterHeaders:   cfg.OuterHeaders,
+		HandshakeLimit: veilgate.HandshakeLimit{Max: zeroOff(cfg.HandshakeLimit)},
 	})
 	if err != nil {
 		return nil, err
@@ -77,6 +89,15 @@ func New(cfg *Config, logger *slog.Logger) (*Proxy, error) {
 		tunnel.ServeHTTP(w, r)
 	})
 	return p, nil
+}
+
+// zeroOff maps the configuration's "0 = off" to the library's "negative = off" (0 there selects
+// the default).
+func zeroOff(v int) int {
+	if v == 0 {
+		return -1
+	}
+	return v
 }
 
 func writeJSON(w http.ResponseWriter, status int, body string) {

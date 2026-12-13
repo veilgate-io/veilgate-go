@@ -22,6 +22,15 @@ type Config struct {
 	Upstream           *url.URL
 	Token              string
 	BasePath           string
+	OpenPath           string
+	CallPath           string
+	SessionHeader      string
+	FieldV             string
+	FieldSuites        string
+	FieldSuite         string
+	FieldPk            string
+	FieldSid           string
+	FieldCt            string
 	MinLevel           int
 	Enabled            bool
 	AllowedOrigins     []string
@@ -37,6 +46,10 @@ type Config struct {
 	LockoutMaxFailures int
 	LockoutDuration    time.Duration
 	SessionTTL         time.Duration
+	PreviousTokens     []string // tokens still accepted during a rotation, newest first
+	Pad                int      // padding block of response records; 0 = no padding
+	OuterHeaders       []string // response headers left on the outer response
+	HandshakeLimit     int      // handshakes per client and minute; 0 = no limit
 	ShowVersion        bool
 	HealthCheck        bool // -healthcheck: probe a running instance and exit
 }
@@ -142,10 +155,23 @@ func Load(args []string, getenv func(string) string, readFile func(string) ([]by
 	c := &Config{}
 	var upstream, tokenFile, secretFile, origins, trusted string
 	var maxBody, maxResponse int64
+	var outerHeaders string
+	fs.IntVar(&c.Pad, "pad", int(n("VEILGATE_PAD", 256)), "pad response records to a multiple of this many bytes; 0 turns padding off (VEILGATE_PAD)")
+	fs.StringVar(&outerHeaders, "outer-headers", envString(getenv, "VEILGATE_OUTER_HEADERS", "Set-Cookie"), "comma-separated upstream response headers left on the outer response, - for none; the rest travel inside the record (VEILGATE_OUTER_HEADERS)")
+	fs.IntVar(&c.HandshakeLimit, "handshake-limit", int(n("VEILGATE_HANDSHAKE_LIMIT", 120)), "handshakes per client and minute before 429; 0 disables (VEILGATE_HANDSHAKE_LIMIT)")
 	fs.StringVar(&c.Listen, "listen", envString(getenv, "VEILGATE_LISTEN", "127.0.0.1:8787"), "address to listen on (VEILGATE_LISTEN)")
 	fs.StringVar(&upstream, "upstream", envString(getenv, "VEILGATE_UPSTREAM", ""), "upstream base URL, e.g. http://127.0.0.1:8080 (VEILGATE_UPSTREAM)")
 	fs.StringVar(&tokenFile, "token-file", "", "file holding the shared token (VEILGATE_TOKEN_FILE; or pass the token in VEILGATE_TOKEN)")
 	fs.StringVar(&c.BasePath, "base-path", envString(getenv, "VEILGATE_BASE_PATH", "/pq"), "path prefix of the tunnel endpoints (VEILGATE_BASE_PATH)")
+	fs.StringVar(&c.OpenPath, "open-path", envString(getenv, "VEILGATE_OPEN_PATH", "/open"), "plaintext handshake segment appended to the base path (VEILGATE_OPEN_PATH)")
+	fs.StringVar(&c.CallPath, "call-path", envString(getenv, "VEILGATE_CALL_PATH", "/call"), "record segment appended to the base path (VEILGATE_CALL_PATH)")
+	fs.StringVar(&c.SessionHeader, "session-header", envString(getenv, "VEILGATE_SESSION_HEADER", "X-PQ-Session"), "session header name, compared case-insensitively (VEILGATE_SESSION_HEADER)")
+	fs.StringVar(&c.FieldV, "field-v", envString(getenv, "VEILGATE_FIELD_V", "v"), "handshake JSON member for the version (VEILGATE_FIELD_V)")
+	fs.StringVar(&c.FieldSuites, "field-suites", envString(getenv, "VEILGATE_FIELD_SUITES", "suites"), "handshake JSON member for the offered suites (VEILGATE_FIELD_SUITES)")
+	fs.StringVar(&c.FieldSuite, "field-suite", envString(getenv, "VEILGATE_FIELD_SUITE", "suite"), "handshake JSON member for the chosen suite (VEILGATE_FIELD_SUITE)")
+	fs.StringVar(&c.FieldPk, "field-pk", envString(getenv, "VEILGATE_FIELD_PK", "pk"), "handshake JSON member for the public key (VEILGATE_FIELD_PK)")
+	fs.StringVar(&c.FieldSid, "field-sid", envString(getenv, "VEILGATE_FIELD_SID", "sid"), "handshake JSON member for the session id (VEILGATE_FIELD_SID)")
+	fs.StringVar(&c.FieldCt, "field-ct", envString(getenv, "VEILGATE_FIELD_CT", "ct"), "handshake JSON member for the ciphertext (VEILGATE_FIELD_CT)")
 	fs.IntVar(&c.MinLevel, "min-level", int(n("VEILGATE_MIN_LEVEL", 3)), "minimum NIST level: 3 or 5 (VEILGATE_MIN_LEVEL)")
 	fs.BoolVar(&c.Enabled, "enabled", b("VEILGATE_ENABLED", true), "false switches the tunnel off: every request gets 404 (VEILGATE_ENABLED)")
 	fs.StringVar(&origins, "allowed-origins", envString(getenv, "VEILGATE_ALLOWED_ORIGINS", ""), "comma-separated CORS origins, or * (VEILGATE_ALLOWED_ORIGINS)")
@@ -179,6 +205,20 @@ func Load(args []string, getenv func(string) string, readFile func(string) ([]by
 	c.InternalSecret, err = secret(getenv, readFile, "VEILGATE_INTERNAL_SECRET", secretFile)
 	note(err)
 	c.AllowedOrigins = splitList(origins)
+	// Previous tokens are secrets: environment or file only, one per line or comma-separated.
+	previous, err := secret(getenv, readFile, "VEILGATE_PREVIOUS_TOKENS", "")
+	note(err)
+	c.PreviousTokens = splitList(strings.ReplaceAll(previous, "\n", ","))
+	c.OuterHeaders = []string{}
+	if outerHeaders != "-" {
+		c.OuterHeaders = append(c.OuterHeaders, splitList(outerHeaders)...)
+	}
+	if c.Pad < 0 || c.Pad > 65536 {
+		note(errors.New("VEILGATE_PAD must be between 0 and 65536"))
+	}
+	if c.HandshakeLimit < 0 {
+		note(errors.New("VEILGATE_HANDSHAKE_LIMIT must not be negative"))
+	}
 
 	if c.Enabled && c.Token == "" {
 		note(errors.New("VEILGATE_TOKEN or VEILGATE_TOKEN_FILE is required (or set VEILGATE_ENABLED=false)"))

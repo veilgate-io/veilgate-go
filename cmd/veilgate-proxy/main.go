@@ -1,8 +1,9 @@
 // Command veilgate-proxy terminates the Veilgate tunnel in front of any HTTP backend.
 //
 // The public web server (nginx, Apache, Caddy, HAProxy) forwards /pq/ to this process. It
-// answers POST /pq/hello and POST /pq/call, restores each inner request and sends it as plain
-// HTTP to VEILGATE_UPSTREAM, then seals the upstream response into one record.
+// answers POST /pq/open and POST /pq/call, restores each inner request and sends it as plain
+// HTTP to VEILGATE_UPSTREAM, then seals the upstream response into one record. The endpoint
+// paths, the session header and the handshake member names are all configurable.
 //
 // Run `veilgate-proxy -h` for every setting. Tokens and secrets are read from the environment
 // or from files, never from flags, and are never logged.

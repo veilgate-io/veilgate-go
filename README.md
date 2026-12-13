@@ -34,11 +34,16 @@ browser ──HTTPS──> web server ──/pq/──> veilgate-proxy ──pla
  @veilgate-io/client   (TLS ends here)      127.0.0.1:8787    + internal header
 ```
 
-1. `POST /pq/hello` — the client sends an ML-KEM/curve public key, the proxy answers with a
+1. `POST /pq/open` — the client sends an ML-KEM/curve public key, the proxy answers with a
    ciphertext. Both derive the record keys; the shared **token** salts the key schedule and is
    never sent.
 2. `POST /pq/call` — each request is one encrypted record; the response comes back as one
    encrypted record bound to that request.
+
+The plaintext handshake endpoint (`/open`), the record endpoint (`/call`), the session header
+and the handshake JSON member names are configurable (see the table below); the defaults above
+need no configuration. They only change how the handshake looks on the wire — client and server
+must be set to match — and are not a substitute for the token or TLS.
 
 A client that does not know the token cannot produce a record that opens (`401`), and repeated
 failures from one address lock it out (`429`).
@@ -91,7 +96,16 @@ flag, and are never logged.
 | `VEILGATE_TOKEN_FILE` | `-token-file` | — | File holding the token (surrounding whitespace is trimmed). Takes precedence over `VEILGATE_TOKEN`. |
 | `VEILGATE_UPSTREAM` | `-upstream` | — | Where restored requests go, e.g. `http://127.0.0.1:8080`. A path prefix is allowed. Required unless disabled. |
 | `VEILGATE_LISTEN` | `-listen` | `127.0.0.1:8787` | Listen address. |
-| `VEILGATE_BASE_PATH` | `-base-path` | `/pq` | Prefix of `/hello` and `/call`. |
+| `VEILGATE_BASE_PATH` | `-base-path` | `/pq` | Prefix of the open and call endpoints. |
+| `VEILGATE_OPEN_PATH` | `-open-path` | `/open` | Plaintext handshake segment appended to the base path (full path `/pq/open`). |
+| `VEILGATE_CALL_PATH` | `-call-path` | `/call` | Record segment appended to the base path (full path `/pq/call`). |
+| `VEILGATE_SESSION_HEADER` | `-session-header` | `X-PQ-Session` | Session header name, compared case-insensitively. |
+| `VEILGATE_FIELD_V` | `-field-v` | `v` | Handshake JSON member for the protocol version (value stays `1`). |
+| `VEILGATE_FIELD_SUITES` | `-field-suites` | `suites` | Handshake JSON member for the offered suites (request). |
+| `VEILGATE_FIELD_SUITE` | `-field-suite` | `suite` | Handshake JSON member for the chosen suite (response and `426`). |
+| `VEILGATE_FIELD_PK` | `-field-pk` | `pk` | Handshake JSON member for the base64 public key (request). |
+| `VEILGATE_FIELD_SID` | `-field-sid` | `sid` | Handshake JSON member for the session id (response). |
+| `VEILGATE_FIELD_CT` | `-field-ct` | `ct` | Handshake JSON member for the base64 ciphertext (response). |
 | `VEILGATE_MIN_LEVEL` | `-min-level` | `3` | Minimum NIST level: `3` accepts both suites, `5` only `hybrid-1024` (clients offering less get `426`). |
 | `VEILGATE_ENABLED` | `-enabled` | `true` | `false` switches the tunnel off (see below). |
 | `VEILGATE_ALLOWED_ORIGINS` | `-allowed-origins` | — | Comma-separated CORS origins for the tunnel endpoints, or `*`. Not needed when the page and `/pq/` share an origin. |
@@ -108,6 +122,11 @@ flag, and are never logged.
 | `VEILGATE_LOCKOUT_MAX_FAILURES` | `-lockout-max-failures` | `10` | Failed records per client address before `429`. `0` or negative disables. |
 | `VEILGATE_LOCKOUT_DURATION` | `-lockout-duration` | `15m` | Length of the lockout window. |
 | `VEILGATE_SESSION_TTL` | `-session-ttl` | `24h` | Idle lifetime of a session. |
+| `VEILGATE_PREVIOUS_TOKENS` | — | — | Tokens still accepted while clients move to a new one, comma-separated, newest first. At most four. |
+| `VEILGATE_PREVIOUS_TOKENS_FILE` | — | — | File holding the previous tokens, one per line. |
+| `VEILGATE_HANDSHAKE_LIMIT` | `-handshake-limit` | `120` | Handshakes per client address and minute before `429 rate_limited`. `0` disables. |
+| `VEILGATE_PAD` | `-pad` | `256` | Pads each response record to a multiple of this many bytes. `0` turns it off. |
+| `VEILGATE_OUTER_HEADERS` | `-outer-headers` | `Set-Cookie` | Upstream response headers left on the outer response, comma-separated; `-` for none. Every other header travels inside the record. |
 
 Other flags: `-version`, and `-healthcheck` (probes `GET /healthz` of the instance on the
 listen address and exits 0 when healthy; the container image uses it because it has no shell).
@@ -131,7 +150,7 @@ identical on the proxy and wherever it is checked.
 ### Switching it off per environment
 
 Set `VEILGATE_ENABLED=false` to run an environment without the tunnel. The proxy then starts
-without a token or upstream, `/pq/hello` and `/pq/call` answer `404`, and `/healthz` keeps
+without a token or upstream, `/pq/open` and `/pq/call` answer `404`, and `/healthz` keeps
 working. On that environment also remove the tunnel-only rule from the web server (nothing
 will carry the internal header) and create the client with `enabled: false`, which makes it
 send ordinary requests through the same code path.
@@ -223,7 +242,7 @@ systemd unit that receives the secrets as credentials, and
 - The headers the client put inside the tunnel (for example `Authorization`), on top of the
   outer request's headers (cookies, `User-Agent`, `X-Forwarded-*`). Headers that describe the
   outer hop — `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Accept-Encoding`,
-  `X-PQ-Session` — cannot be set from inside the tunnel.
+  and the session header (`X-PQ-Session` by default) — cannot be set from inside the tunnel.
 - The internal header, when configured. Hop-by-hop headers are removed in both directions.
 
 The upstream's status and body return inside the record: a JSON body as JSON, anything else as
@@ -239,7 +258,7 @@ through the tunnel. Serve those on paths the client sends outside it.
 | Request | Answer |
 |---|---|
 | `GET /healthz` | `200 {"status":"ok"}` |
-| `POST /pq/hello` | `200` handshake · `400 bad_request` · `426 suite_required` · `429 locked` |
+| `POST /pq/open` | `200` handshake · `400 bad_request` · `426 suite_required` · `429 locked` |
 | `POST /pq/call` | `200` sealed record · `401 pq_session` (unknown or expired session) · `401 unauthorized` (record does not open: wrong token or tampering) · `409 pq_replay` · `413 too_large` · `429 locked` |
 | anything else | `404` — the proxy never relays a plaintext request |
 
@@ -278,12 +297,22 @@ ordinary request; whatever they write is buffered and returned as one sealed rec
 `veilgate.Tunnelled(r)` tells a handler whether the request came through the tunnel.
 
 `Options` mirrors the JavaScript server: `Enabled`, `Token` or `TokenFunc`, `BasePath`,
+`OpenPath` (default `/open`), `CallPath` (default `/call`), `SessionHeader` (default
+`X-PQ-Session`), `Fields` (rename the handshake JSON members `v`/`suites`/`suite`/`pk`/`sid`/`ct`),
 `MinLevel`, `ProtectedPaths` (`/auth/**` is `/auth` and everything below it, `*` is one path
-segment), `Store`, `SessionTTL`, `PendingTTL`, `SeenMax`, `MaxBodySize`, `Lockout`, `CORS` and
-`ClientKey`. Behind a reverse proxy set `ClientKey` to return the client address your proxy
-reports, otherwise every client shares one lockout counter.
+segment), `Store`, `SessionTTL`, `PendingTTL`, `SeenMax`, `MaxBodySize`, `Lockout`, `CORS`,
+`ClientKey`, `PreviousTokens` (token rotation), `HandshakeLimit` (default 120 per minute and
+client, answered `429 rate_limited`), `Pad` (default 256 bytes, negative for none) and
+`OuterHeaders` (default `Set-Cookie`; every other response header travels inside the record). `OpenPath`, `CallPath`, `SessionHeader` and `Fields` only change how the plaintext
+handshake looks on the wire; the client must be configured to match. Behind a reverse proxy set
+`ClientKey` to return the client address your proxy reports, otherwise every client shares one
+lockout counter.
 
-`veilgate.New(options)` returns the `Engine` (`Hello`, `Open`, `Seal`) for other frameworks,
+WebSockets through the tunnel (`/pq/ws`, SPEC §13) are not served by this module or by
+`veilgate-proxy` yet; the JavaScript and Java servers serve them.
+
+`veilgate.New(options)` returns the `Engine` (`Hello`, `Open`, `Seal`, `SealWithHeaders`,
+`SplitHeaders`) for other frameworks,
 and `SessionStore` is the interface to implement for sessions shared between instances.
 
 ## Security notes

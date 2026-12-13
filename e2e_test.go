@@ -126,8 +126,11 @@ func TestHappyPathBothSuites(t *testing.T) {
 			if h.Get("ETag") != "" {
 				t.Error("the application's ETag leaked onto the record")
 			}
-			if h.Get("X-App") != "yes" {
-				t.Error("application response headers should reach the outer response")
+			if h.Get("X-App") != "" {
+				t.Error("an application response header is visible on the outer response")
+			}
+			if in.Headers["x-app"] != "yes" || in.Headers["etag"] == nil {
+				t.Errorf("application response headers should travel inside the record: %v", in.Headers)
 			}
 		})
 	}
@@ -339,16 +342,16 @@ func TestHelloRejectsMalformedRequests(t *testing.T) {
 		"pk not a string":  `{"v":1,"suites":["hybrid-768"],"pk":7}`,
 		"pk of other size": `{"v":1,"suites":["hybrid-768"],"pk":"` + wrongSuiteKey + `"}`,
 	} {
-		if status, m := postJSON(t, srv.URL+"/pq/hello", body); status != http.StatusBadRequest || m["error"] != "bad_request" {
+		if status, m := postJSON(t, srv.URL+"/pq/open", body); status != http.StatusBadRequest || m["error"] != "bad_request" {
 			t.Errorf("%s: %d %v", name, status, m)
 		}
 	}
-	status, m := postJSON(t, srv.URL+"/pq/hello", `{"v":1,"suites":["rot13"],"pk":""}`)
+	status, m := postJSON(t, srv.URL+"/pq/open", `{"v":1,"suites":["rot13"],"pk":""}`)
 	if status != http.StatusUpgradeRequired || m["error"] != "suite_required" || m["suite"] != veilgate.SuiteHybrid768 {
 		t.Errorf("unknown suite: %d %v", status, m)
 	}
 	big := `{"v":1,"suites":["hybrid-768"],"pk":"` + strings.Repeat("A", veilgate.MaxHelloBytes) + `"}`
-	if status, m := postJSON(t, srv.URL+"/pq/hello", big); status != http.StatusRequestEntityTooLarge || m["error"] != "too_large" {
+	if status, m := postJSON(t, srv.URL+"/pq/open", big); status != http.StatusRequestEntityTooLarge || m["error"] != "too_large" {
 		t.Errorf("oversized hello: %d %v", status, m)
 	}
 }
@@ -507,7 +510,7 @@ func TestCORS(t *testing.T) {
 	}
 
 	any := serve(t, veilgate.Options{CORS: veilgate.CORS{AllowedOrigins: []string{"*"}}})
-	req, _ := http.NewRequest(http.MethodOptions, any.URL+"/pq/hello", nil)
+	req, _ := http.NewRequest(http.MethodOptions, any.URL+"/pq/open", nil)
 	req.Header.Set("Origin", "https://whoever.example")
 	wild, _ := http.DefaultClient.Do(req)
 	wild.Body.Close()
@@ -519,8 +522,8 @@ func TestCORS(t *testing.T) {
 func TestDisabledDoesNothing(t *testing.T) {
 	// No token needed when disabled.
 	srv := serve(t, veilgate.Options{Enabled: veilgate.Bool(false), ProtectedPaths: []string{"/auth/**"}})
-	if status, _ := postJSON(t, srv.URL+"/pq/hello", `{"v":1,"suites":["hybrid-768"],"pk":""}`); status != http.StatusNotFound {
-		t.Fatalf("/pq/hello must fall through to the application (404), got %d", status)
+	if status, _ := postJSON(t, srv.URL+"/pq/open", `{"v":1,"suites":["hybrid-768"],"pk":""}`); status != http.StatusNotFound {
+		t.Fatalf("/pq/open must fall through to the application (404), got %d", status)
 	}
 	res, err := http.Post(srv.URL+"/auth/login", "application/json", bytes.NewReader(nil))
 	if err != nil {
@@ -540,8 +543,8 @@ func TestCustomBasePathAndTokenFunc(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e.HelloPath() != "/api/tunnel/hello" || e.CallPath() != "/api/tunnel/call" {
-		t.Fatalf("paths: %s %s", e.HelloPath(), e.CallPath())
+	if e.OpenPath() != "/api/tunnel/open" || e.CallPath() != "/api/tunnel/call" {
+		t.Fatalf("paths: %s %s", e.OpenPath(), e.CallPath())
 	}
 	srv := httptest.NewServer(e.Middleware(app()))
 	defer srv.Close()
@@ -552,7 +555,77 @@ func TestCustomBasePathAndTokenFunc(t *testing.T) {
 	if _, err := c.Call(testclient.Message{P: "/public"}); err != nil {
 		t.Fatal(err)
 	}
-	if status, _ := postJSON(t, srv.URL+"/pq/hello", "{}"); status != http.StatusNotFound {
+	if status, _ := postJSON(t, srv.URL+"/pq/open", "{}"); status != http.StatusNotFound {
 		t.Fatalf("default path must not exist, got %d", status)
+	}
+}
+
+// TestCustomHandshakeProfile drives a fully non-default profile end to end: custom endpoint
+// paths, a custom session header and every handshake member renamed. Client and server agree,
+// so both a 426 renegotiation and a happy-path round trip succeed, while a default-named
+// handshake and the default path are rejected.
+func TestCustomHandshakeProfile(t *testing.T) {
+	fields := veilgate.Fields{V: "ver", Suites: "offer", Suite: "chosen", Pk: "key", Sid: "session", Ct: "cipher"}
+	srv := serve(t, veilgate.Options{
+		MinLevel:      5,
+		OpenPath:      "/x/start",
+		CallPath:      "/x/go",
+		SessionHeader: "X-Tunnel-Id",
+		Fields:        fields,
+	})
+	profile := func(suites ...string) *testclient.Client {
+		return &testclient.Client{
+			BaseURL: srv.URL, Token: token, Suites: suites,
+			OpenPath: "/x/start", CallPath: "/x/go", SessionHeader: "X-Tunnel-Id", Fields: fields,
+		}
+	}
+
+	// 426 renegotiation: hybrid-768 is below MinLevel 5; the required suite comes back under the
+	// configured member name, not the default "suite".
+	res, err := profile(veilgate.SuiteHybrid768).Hello()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != http.StatusUpgradeRequired || res.JSON["error"] != "suite_required" || res.JSON["chosen"] != veilgate.SuiteHybrid1024 {
+		t.Fatalf("426 with custom names: %d %s", res.Status, res.Body)
+	}
+	if _, ok := res.JSON["suite"]; ok {
+		t.Fatal("the 426 body used the default member name 'suite'")
+	}
+
+	// Happy path after moving the required suite to the front of the offer.
+	c := profile(veilgate.SuiteHybrid1024, veilgate.SuiteHybrid768)
+	hello, err := c.Hello()
+	if err != nil || hello.Status != http.StatusOK {
+		t.Fatalf("hello: %v %s", err, hello.Body)
+	}
+	for _, def := range []string{"v", "suite", "sid", "ct"} {
+		if _, ok := hello.JSON[def]; ok {
+			t.Fatalf("handshake response used the default member %q", def)
+		}
+	}
+	for _, custom := range []string{"ver", "chosen", "session", "cipher"} {
+		if _, ok := hello.JSON[custom]; !ok {
+			t.Fatalf("handshake response is missing the configured member %q", custom)
+		}
+	}
+	in, err := c.Call(testclient.Message{M: "POST", P: "/api/echo", B: map[string]any{"hi": "there"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.Status != http.StatusOK {
+		t.Fatalf("inner status %d", in.Status)
+	}
+	if got := decode(t, in.Body); got["path"] != "/api/echo" || got["body"] != `{"hi":"there"}` || got["tunnelled"] != true {
+		t.Fatalf("round trip: %v", got)
+	}
+
+	// The custom server rejects a default-named handshake (it looks for "ver", not "v").
+	if status, m := postJSON(t, srv.URL+"/pq/x/start", `{"v":1,"suites":["hybrid-1024"],"pk":""}`); status != http.StatusBadRequest || m["error"] != "bad_request" {
+		t.Fatalf("default-named handshake should be bad_request: %d %v", status, m)
+	}
+	// And the renamed default open path does not exist on this server.
+	if status, _ := postJSON(t, srv.URL+"/pq/open", "{}"); status != http.StatusNotFound {
+		t.Fatalf("default open path must not exist, got %d", status)
 	}
 }

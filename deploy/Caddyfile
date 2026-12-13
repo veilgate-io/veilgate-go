@@ -41,7 +41,7 @@
 		header @plaintext_on_tunnel_only Content-Type application/json
 		respond @plaintext_on_tunnel_only `{"error":"tunnel_required"}` 403
 
-		# The tunnel endpoints: POST /pq/hello and POST /pq/call. Caddy sets X-Forwarded-For
+		# The tunnel endpoints: POST /pq/open and POST /pq/call. Caddy sets X-Forwarded-For
 		# to the client address; veilgate-proxy keys its lockout by it.
 		reverse_proxy /pq/* {$VEILGATE_PROXY_ADDR:127.0.0.1:8787}
 

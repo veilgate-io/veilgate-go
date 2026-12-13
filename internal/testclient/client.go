@@ -23,9 +23,40 @@ type Client struct {
 	Origin   string   // sent as the Origin header when set
 	HTTP     *http.Client
 
+	// Wire-naming profile. Each empty field uses the protocol default, so the zero Client talks to
+	// a default-configured server.
+	OpenPath      string // open segment appended to BasePath; default "/open"
+	CallPath      string // call segment appended to BasePath; default "/call"
+	SessionHeader string // session header name; default veilgate.SessionHeader
+	Fields        veilgate.Fields
+
 	SID     string
 	Keys    veilgate.Keys
 	Counter uint64
+}
+
+func orDefault(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
+}
+
+func (c *Client) fields() veilgate.Fields {
+	return veilgate.Fields{
+		V:      orDefault(c.Fields.V, "v"),
+		Suites: orDefault(c.Fields.Suites, "suites"),
+		Suite:  orDefault(c.Fields.Suite, "suite"),
+		Pk:     orDefault(c.Fields.Pk, "pk"),
+		Sid:    orDefault(c.Fields.Sid, "sid"),
+		Ct:     orDefault(c.Fields.Ct, "ct"),
+	}
+}
+
+func (c *Client) openURL() string { return c.base() + orDefault(c.OpenPath, "/open") }
+func (c *Client) callURL() string { return c.base() + orDefault(c.CallPath, "/call") }
+func (c *Client) sessionHeader() string {
+	return orDefault(c.SessionHeader, veilgate.SessionHeader)
 }
 
 // Response is a plaintext HTTP answer of a tunnel endpoint.
@@ -50,7 +81,7 @@ func (c *Client) post(url, contentType string, body []byte, sid string) (*Respon
 	}
 	req.Header.Set("Content-Type", contentType)
 	if sid != "" {
-		req.Header.Set(veilgate.SessionHeader, sid)
+		req.Header.Set(c.sessionHeader(), sid)
 	}
 	if c.Origin != "" {
 		req.Header.Set("Origin", c.Origin)
@@ -88,15 +119,16 @@ func (c *Client) Hello() (*Response, error) {
 		return nil, err
 	}
 	pk := kp.PublicKey()
-	body, _ := json.Marshal(map[string]any{"v": 1, "suites": ids, "pk": base64.StdEncoding.EncodeToString(pk)})
-	res, err := c.post(c.base()+"/hello", "application/json", body, "")
+	f := c.fields()
+	body, _ := json.Marshal(map[string]any{f.V: 1, f.Suites: ids, f.Pk: base64.StdEncoding.EncodeToString(pk)})
+	res, err := c.post(c.openURL(), "application/json", body, "")
 	if err != nil || res.Status != http.StatusOK {
 		return res, err
 	}
-	if got, _ := res.JSON["suite"].(string); got != suite.ID {
+	if got, _ := res.JSON[f.Suite].(string); got != suite.ID {
 		return res, fmt.Errorf("server chose %q, offered %q", got, suite.ID)
 	}
-	ctText, _ := res.JSON["ct"].(string)
+	ctText, _ := res.JSON[f.Ct].(string)
 	ct, err := base64.StdEncoding.DecodeString(ctText)
 	if err != nil {
 		return res, err
@@ -108,7 +140,7 @@ func (c *Client) Hello() (*Response, error) {
 	if c.Keys, err = veilgate.DeriveKeys(suite, shared, c.Token, pk, ct); err != nil {
 		return res, err
 	}
-	c.SID, _ = res.JSON["sid"].(string)
+	c.SID, _ = res.JSON[f.Sid].(string)
 	c.Counter = 0
 	return res, nil
 }
@@ -134,14 +166,17 @@ func (c *Client) Seal(msg any) (counter uint64, record []byte, err error) {
 
 // Post sends a record to /call and returns the raw answer.
 func (c *Client) Post(record []byte) (*Response, error) {
-	return c.post(c.base()+"/call", "application/octet-stream", record, c.SID)
+	return c.post(c.callURL(), "application/octet-stream", record, c.SID)
 }
 
 // Inner is the decrypted response of a call.
 type Inner struct {
 	Status int             `json:"s"`
 	Body   json.RawMessage `json:"b"`
-	Outer  *Response       `json:"-"`
+	// Headers are the application's response headers carried in the record: lower-case name to a
+	// string, or to an array when the header was sent more than once.
+	Headers map[string]any `json:"h"`
+	Outer   *Response      `json:"-"`
 }
 
 // Open decrypts a response record bound to the given request counter.

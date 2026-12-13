@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	veilgate "github.com/veilgate-io/veilgate-go"
 	"github.com/veilgate-io/veilgate-go/internal/testclient"
 )
 
@@ -166,12 +167,16 @@ func TestProxyRoundTrip(t *testing.T) {
 		t.Errorf("Host %q: the original host should be preserved", got.Host)
 	}
 
-	// Outer response: one opaque record; end-to-end upstream headers pass, hop-by-hop ones do not.
+	// Outer response: one opaque record. Upstream headers travel inside it; only the cookie stays
+	// outside (a browser stores it from a real header), and hop-by-hop headers go nowhere.
 	h := in.Outer.Header
-	if h.Get("Content-Type") != "application/octet-stream" || h.Get("X-Upstream") != "1" || h.Get("Set-Cookie") == "" {
+	if h.Get("Content-Type") != "application/octet-stream" || h.Get("X-Upstream") != "" || h.Get("Set-Cookie") == "" {
 		t.Errorf("outer headers: %v", h)
 	}
-	if h.Get("Keep-Alive") != "" {
+	if in.Headers["x-upstream"] != "1" || in.Headers["set-cookie"] != nil {
+		t.Errorf("inner headers: %v", in.Headers)
+	}
+	if h.Get("Keep-Alive") != "" || in.Headers["keep-alive"] != nil {
 		t.Error("hop-by-hop response header forwarded")
 	}
 }
@@ -317,6 +322,55 @@ func TestProxyLockoutUsesTheForwardedClient(t *testing.T) {
 	// A client cannot dodge the lockout by prepending addresses: the web server appends the real one.
 	if res, _ := as("1.2.3.4, 203.0.113.9", token).Hello(); res.Status != http.StatusTooManyRequests {
 		t.Fatalf("spoofed X-Forwarded-For escaped the lockout: %d", res.Status)
+	}
+}
+
+// TestProxyCustomHandshakeProfile exercises the env-var wiring of a non-default profile through
+// the proxy: renamed endpoints, a custom session header and renamed handshake members all pass
+// from Config into the engine, and a client with the matching profile completes a 426
+// renegotiation and a round trip to the upstream.
+func TestProxyCustomHandshakeProfile(t *testing.T) {
+	up := newUpstream(t)
+	srv, _ := start(t, map[string]string{
+		"VEILGATE_UPSTREAM":       up.URL,
+		"VEILGATE_OPEN_PATH":      "/start",
+		"VEILGATE_CALL_PATH":      "/go",
+		"VEILGATE_SESSION_HEADER": "X-Tunnel-Id",
+		"VEILGATE_FIELD_V":        "ver",
+		"VEILGATE_FIELD_SUITES":   "offer",
+		"VEILGATE_FIELD_SUITE":    "chosen",
+		"VEILGATE_FIELD_PK":       "key",
+		"VEILGATE_FIELD_SID":      "session",
+		"VEILGATE_FIELD_CT":       "cipher",
+		"VEILGATE_MIN_LEVEL":      "5",
+	})
+	fields := veilgate.Fields{V: "ver", Suites: "offer", Suite: "chosen", Pk: "key", Sid: "session", Ct: "cipher"}
+	profile := func(suites ...string) *testclient.Client {
+		return &testclient.Client{
+			BaseURL: srv.URL, Token: token, Suites: suites,
+			OpenPath: "/start", CallPath: "/go", SessionHeader: "X-Tunnel-Id", Fields: fields,
+		}
+	}
+	res, err := profile(veilgate.SuiteHybrid768).Hello()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != http.StatusUpgradeRequired || res.JSON["chosen"] != veilgate.SuiteHybrid1024 {
+		t.Fatalf("426 with custom names: %d %s", res.Status, res.Body)
+	}
+	c := profile(veilgate.SuiteHybrid1024, veilgate.SuiteHybrid768)
+	if r, err := c.Hello(); err != nil || r.Status != http.StatusOK {
+		t.Fatalf("hello: %v %+v", err, r)
+	}
+	in, err := c.Call(testclient.Message{M: "GET", P: "/json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.Status != http.StatusCreated {
+		t.Fatalf("inner status %d: %s", in.Status, in.Body)
+	}
+	if got := up.take(); got == nil || got.URI != "/json" {
+		t.Fatalf("upstream did not see the restored request: %+v", got)
 	}
 }
 

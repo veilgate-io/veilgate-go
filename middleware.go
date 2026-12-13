@@ -47,8 +47,8 @@ func (e *Engine) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		isHello := r.URL.Path == e.helloPath
-		if !isHello && r.URL.Path != e.callPath {
+		isOpen := r.URL.Path == e.openPath
+		if !isOpen && r.URL.Path != e.callPath {
 			// Sensitive endpoints may be declared tunnel-only: refuse them in plaintext.
 			if e.protectedRequest(r) {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "tunnel_required"}, nil)
@@ -60,7 +60,7 @@ func (e *Engine) Middleware(next http.Handler) http.Handler {
 		cors := e.CORSHeaders(r.Header.Get("Origin"))
 		if r.Method == http.MethodOptions {
 			setHeaders(w, cors)
-			setHeaders(w, preflightHeaders)
+			setHeaders(w, e.preflightHeaders())
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -71,7 +71,7 @@ func (e *Engine) Middleware(next http.Handler) http.Handler {
 		client := e.clientOf(r)
 		fail := func() { writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "veilgate_error"}, cors) }
 
-		if isHello {
+		if isOpen {
 			body, tooLarge, err := readLimited(w, r, MaxHelloBytes)
 			if tooLarge {
 				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "too_large"}, cors)
@@ -95,7 +95,7 @@ func (e *Engine) Middleware(next http.Handler) http.Handler {
 		} else if err != nil {
 			return
 		}
-		call, reply, err := e.Open(r.Context(), r.Header.Get(SessionHeader), record, client)
+		call, reply, err := e.Open(r.Context(), r.Header.Get(e.sessionHdr), record, client)
 		if err != nil {
 			fail()
 			return
@@ -105,18 +105,20 @@ func (e *Engine) Middleware(next http.Handler) http.Handler {
 			return
 		}
 		sendSealed := func(status int, body []byte, appHeaders http.Header) {
-			sealed, err := e.Seal(r.Context(), call.Ctx, status, body)
-			if err != nil {
+			// The application's headers travel inside the record; only the outer ones stay visible.
+			inner, outer := e.SplitHeaders(appHeaders)
+			sealed, err := e.SealWithHeaders(r.Context(), call.Ctx, status, body, inner)
+			if errors.Is(err, ErrSessionGone) {
+				// The session vanished while the application was working: make the client handshake again.
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "pq_session"}, cors)
+				return
+			} else if err != nil {
 				fail()
 				return
 			}
 			h := w.Header()
-			for k, v := range appHeaders {
+			for k, v := range outer {
 				h[k] = v
-			}
-			// The outer response is always an uncompressed binary record.
-			for _, k := range []string{"Content-Encoding", "Transfer-Encoding", "Etag", "Content-Range", "Accept-Ranges", "Last-Modified", "Trailer"} {
-				h.Del(k)
 			}
 			setHeaders(w, cors)
 			h.Set("Content-Type", "application/octet-stream")
@@ -130,7 +132,7 @@ func (e *Engine) Middleware(next http.Handler) http.Handler {
 			sendSealed(http.StatusBadRequest, badRequest, nil)
 			return
 		}
-		inner, err := restoreRequest(r, call)
+		inner, err := e.restoreRequest(r, call)
 		if err != nil {
 			sendSealed(http.StatusBadRequest, badRequest, nil)
 			return
@@ -202,13 +204,13 @@ func readLimited(w http.ResponseWriter, r *http.Request, limit int) (body []byte
 
 // restoreRequest builds the request the application sees: the inner method, URL, headers and
 // body on top of the outer request's connection details.
-func restoreRequest(r *http.Request, call *Call) (*http.Request, error) {
+func (e *Engine) restoreRequest(r *http.Request, call *Call) (*http.Request, error) {
 	u, err := url.ParseRequestURI(call.Path)
 	if err != nil || u.Host != "" || u.Scheme != "" {
 		return nil, errors.New("veilgate: bad inner path")
 	}
 	inner := r.Clone(context.WithValue(r.Context(), tunnelKey{}, true))
-	for _, h := range []string{SessionHeader, "Content-Length", "Content-Type", "Transfer-Encoding", "Accept-Encoding"} {
+	for _, h := range []string{e.sessionHdr, "Content-Length", "Content-Type", "Transfer-Encoding", "Accept-Encoding"} {
 		inner.Header.Del(h)
 	}
 	for name, value := range call.Headers {

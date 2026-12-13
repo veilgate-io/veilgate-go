@@ -1,6 +1,7 @@
 package veilgate
 
 import (
+	"container/list"
 	"context"
 	"slices"
 	"sync"
@@ -43,9 +44,11 @@ type SessionStore interface {
 type memEntry struct {
 	data      Session
 	expiresAt time.Time
+	deadline  time.Time // zero: no maximum lifetime
 	floor     uint64
 	out       uint64
 	seen      map[uint64]struct{}
+	waiting   *list.Element // position in MemoryStore.pending while not authenticated
 }
 
 type memFailure struct {
@@ -53,20 +56,70 @@ type memFailure struct {
 	expiresAt time.Time
 }
 
+// Defaults of MemoryStore.
+const (
+	DefaultMaxLifetime   = 24 * time.Hour
+	DefaultMaxPending    = 10000
+	memoryStoreSweepStep = 5 * time.Second
+)
+
+// MemoryStoreOptions tunes a MemoryStore. The zero value means the defaults.
+type MemoryStoreOptions struct {
+	// Now replaces the clock, for tests.
+	Now func() time.Time
+	// MaxLifetime drops a session this long after its handshake, however busy it is; the client
+	// then handshakes again. Default 24 hours; negative means no limit.
+	MaxLifetime time.Duration
+	// MaxPending is how many sessions may wait for their first record at once. A handshake beyond
+	// that evicts the oldest waiting one, so a flood of handshakes cannot grow the store.
+	// Default 10000; negative means no limit.
+	MaxPending int
+}
+
 // MemoryStore is the in-process SessionStore.
 type MemoryStore struct {
-	mu       sync.Mutex
-	sessions map[string]*memEntry
-	failures map[string]memFailure
-	now      func() time.Time
+	mu          sync.Mutex
+	sessions    map[string]*memEntry
+	pending     *list.List // sids that have not authenticated yet, oldest first
+	failures    map[string]memFailure
+	now         func() time.Time
+	maxLifetime time.Duration
+	maxPending  int
+	sweptAt     time.Time
 }
 
 // NewMemoryStore returns an empty in-memory store.
-func NewMemoryStore() *MemoryStore { return NewMemoryStoreWithClock(time.Now) }
+func NewMemoryStore() *MemoryStore { return NewMemoryStoreWithOptions(MemoryStoreOptions{}) }
 
 // NewMemoryStoreWithClock is NewMemoryStore with a replaceable clock, for tests.
 func NewMemoryStoreWithClock(now func() time.Time) *MemoryStore {
-	return &MemoryStore{sessions: map[string]*memEntry{}, failures: map[string]memFailure{}, now: now}
+	return NewMemoryStoreWithOptions(MemoryStoreOptions{Now: now})
+}
+
+// NewMemoryStoreWithOptions returns an empty in-memory store with the given limits.
+func NewMemoryStoreWithOptions(o MemoryStoreOptions) *MemoryStore {
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	if o.MaxLifetime == 0 {
+		o.MaxLifetime = DefaultMaxLifetime
+	}
+	if o.MaxPending == 0 {
+		o.MaxPending = DefaultMaxPending
+	}
+	return &MemoryStore{
+		sessions: map[string]*memEntry{}, pending: list.New(), failures: map[string]memFailure{},
+		now: o.Now, maxLifetime: o.MaxLifetime, maxPending: o.MaxPending,
+	}
+}
+
+func (m *MemoryStore) remove(sid string) {
+	if e := m.sessions[sid]; e != nil {
+		if e.waiting != nil {
+			m.pending.Remove(e.waiting)
+		}
+		delete(m.sessions, sid)
+	}
 }
 
 func (m *MemoryStore) live(sid string) *memEntry {
@@ -75,7 +128,7 @@ func (m *MemoryStore) live(sid string) *memEntry {
 		return nil
 	}
 	if !e.expiresAt.After(m.now()) {
-		delete(m.sessions, sid)
+		m.remove(sid)
 		return nil
 	}
 	return e
@@ -83,9 +136,10 @@ func (m *MemoryStore) live(sid string) *memEntry {
 
 func (m *MemoryStore) sweep() {
 	now := m.now()
+	m.sweptAt = now
 	for sid, e := range m.sessions {
 		if !e.expiresAt.After(now) {
-			delete(m.sessions, sid)
+			m.remove(sid)
 		}
 	}
 	for key, f := range m.failures {
@@ -99,8 +153,22 @@ func (m *MemoryStore) sweep() {
 func (m *MemoryStore) Create(_ context.Context, sid string, s Session, pendingTTL time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.sweep()
-	m.sessions[sid] = &memEntry{data: s, expiresAt: m.now().Add(pendingTTL), seen: map[uint64]struct{}{}}
+	now := m.now()
+	if m.sweptAt.IsZero() || now.Sub(m.sweptAt) >= memoryStoreSweepStep {
+		m.sweep()
+	}
+	m.remove(sid)
+	e := &memEntry{data: s, expiresAt: now.Add(pendingTTL), seen: map[uint64]struct{}{}}
+	if m.maxLifetime > 0 {
+		e.deadline = now.Add(m.maxLifetime)
+	}
+	m.sessions[sid] = e
+	if !s.Authenticated {
+		e.waiting = m.pending.PushBack(sid)
+		if m.maxPending > 0 && m.pending.Len() > m.maxPending {
+			m.remove(m.pending.Front().Value.(string))
+		}
+	}
 	return nil
 }
 
@@ -143,7 +211,14 @@ func (m *MemoryStore) AcceptCounter(_ context.Context, sid string, counter uint6
 		}
 	}
 	e.data.Authenticated = true
+	if e.waiting != nil {
+		m.pending.Remove(e.waiting)
+		e.waiting = nil
+	}
 	e.expiresAt = m.now().Add(idleTTL)
+	if !e.deadline.IsZero() && e.expiresAt.After(e.deadline) {
+		e.expiresAt = e.deadline
+	}
 	return true, nil
 }
 
@@ -163,7 +238,7 @@ func (m *MemoryStore) NextOutCounter(_ context.Context, sid string) (uint64, err
 func (m *MemoryStore) Delete(_ context.Context, sid string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.sessions, sid)
+	m.remove(sid)
 	return nil
 }
 
